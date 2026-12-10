@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { X, AlertCircle, CheckCircle, User, PenTool, Loader2, BookOpen, Shield } from "lucide-react";
+import { X, AlertCircle, CheckCircle, User, PenTool, Loader2, BookOpen, Shield, Clock } from "lucide-react";
 import api from "../configs/api";
 
 export default function EditFacultyModal({ faculty, isOpen, onClose, onSuccess }) {
   const [formData, setFormData] = useState({
-    name: faculty?.name || ""
+    name: faculty?.name || "",
+    maxWeeklyLectures: limitToText(faculty?.max_weekly_lectures)
   });
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -12,7 +13,10 @@ export default function EditFacultyModal({ faculty, isOpen, onClose, onSuccess }
 
   useEffect(() => {
     if (faculty && isOpen) {
-      setFormData({ name: faculty.name });
+      setFormData({
+        name: faculty.name,
+        maxWeeklyLectures: limitToText(faculty.max_weekly_lectures)
+      });
       setErrorMsg("");
       setSuccessMsg("");
     }
@@ -26,14 +30,31 @@ export default function EditFacultyModal({ faculty, isOpen, onClose, onSuccess }
       return;
     }
 
+    // Empty = no limit (null); otherwise a non-negative whole number
+    const limitText = String(formData.maxWeeklyLectures ?? "").trim();
+    if (limitText !== "" && !/^\d+$/.test(limitText)) {
+      setErrorMsg("Max lectures per week must be a whole number of 0 or more (leave empty for no limit)");
+      return;
+    }
+    const maxWeeklyLectures = limitText === "" ? null : parseInt(limitText, 10);
+
     setLoading(true);
     setErrorMsg("");
     setSuccessMsg("");
 
     try {
-      const response = await api.put(`/api/faculties/${faculty.id}`, {
-        name: formData.name.trim()
-      });
+      const response = await api.put(
+        `/api/faculties/${faculty.id}`,
+        {
+          name: formData.name.trim(),
+          max_weekly_lectures: maxWeeklyLectures
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem("token")}`
+          }
+        }
+      );
 
       if (response.data.success) {
         setSuccessMsg("Tutor updated successfully!");
@@ -134,6 +155,30 @@ export default function EditFacultyModal({ faculty, isOpen, onClose, onSuccess }
                 </div>
               </div>
 
+              {/* Max Lectures Per Week Field */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-indigo-600" />
+                  Max lectures per week
+                </label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={formData.maxWeeklyLectures}
+                    onChange={(e) => setFormData({ ...formData, maxWeeklyLectures: e.target.value })}
+                    placeholder="Leave empty for no limit"
+                    className="w-full px-4 py-3 pl-11 bg-white border border-gray-300 text-gray-900 placeholder-gray-500 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all shadow-sm"
+                  />
+                  <Clock className="absolute left-3 top-3.5 w-5 h-5 text-gray-400" />
+                </div>
+                <p className="text-xs text-gray-500 mt-2 flex items-center gap-1">
+                  <Info className="w-3 h-3" />
+                  The timetable generator will not assign more lectures per week than this
+                </p>
+              </div>
+
               {/* Current Information */}
               <div className="p-4 bg-gradient-to-r from-gray-50 to-gray-100/50 rounded-xl border border-gray-200">
                 <h3 className="text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
@@ -149,6 +194,14 @@ export default function EditFacultyModal({ faculty, isOpen, onClose, onSuccess }
                     <span className="text-gray-600">New Name:</span>
                     <span className={`font-medium ${formData.name ? 'text-emerald-600' : 'text-gray-400'}`}>
                       {formData.name || "Not set"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-600">Weekly Limit:</span>
+                    <span className="font-medium text-gray-900">
+                      {limitToText(faculty.max_weekly_lectures) === ""
+                        ? "No weekly limit"
+                        : `${faculty.max_weekly_lectures} lectures`}
                     </span>
                   </div>
                 </div>
@@ -224,6 +277,10 @@ export default function EditFacultyModal({ faculty, isOpen, onClose, onSuccess }
     </div>
   );
 }
+
+// Weekly limit (int or null) -> input text ("" = no limit)
+const limitToText = (value) =>
+  value === null || value === undefined ? "" : String(value);
 
 // Helper Info icon component
 const Info = ({ className }) => (

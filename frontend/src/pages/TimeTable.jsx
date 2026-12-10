@@ -52,6 +52,7 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 export default function TimeTable() {
   const location = useLocation();
@@ -65,13 +66,7 @@ export default function TimeTable() {
     "Saturday",
   ];
 
-  const timeSlots = [
-    { label: "Lecture 1", value: "Time Slot 1" },
-    { label: "Lecture 2", value: "Time Slot 2" },
-    { label: "Lecture 3", value: "Time Slot 3" },
-    { label: "Lecture 4", value: "Time Slot 4" },
-    { label: "Lecture 5", value: "Time Slot 5" },
-  ];
+  // Lecture slots per day come from the admin timetable settings
 
   const branchOptions = ["CSE", "CSE(AIML)", "DS", "IT"];
   const divisionOptions = [
@@ -377,6 +372,7 @@ export default function TimeTable() {
   ======================= */
   const [sem, setSem] = useState(location.state?.sem || 1);
   const [branch, setBranch] = useState(location.state?.branch || "CSE");
+  const { timeSlots, loading: settingsLoading } = useTimetableSettings(branch, sem);
   const [selectedDivisions, setSelectedDivisions] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
@@ -1360,13 +1356,16 @@ Generated on: ${new Date().toLocaleString()}
           EFFECTS
   ======================= */
   useEffect(() => {
+    // Wait for the slot settings so fetched timetables use the right slot count
+    if (settingsLoading) return;
     // On initial load, if we have branch and sem from location state, load all classes
     if (isInitialLoad && location.state?.branch && location.state?.sem) {
       fetchAllClassesForBranch();
     }
-  }, []);
+  }, [settingsLoading]);
 
   useEffect(() => {
+    if (settingsLoading) return;
     if (!isInitialLoad && selectedDivisions.length > 0) {
       const debounceTimer = setTimeout(() => {
         fetchTimetables();
@@ -1378,7 +1377,7 @@ Generated on: ${new Date().toLocaleString()}
       setExistingTimetables({});
       setErrorMsg("");
     }
-  }, [sem, branch, selectedDivisions]);
+  }, [sem, branch, selectedDivisions, settingsLoading]);
 
   // Fetch Telegram Chat IDs when branch or semester changes
   useEffect(() => {

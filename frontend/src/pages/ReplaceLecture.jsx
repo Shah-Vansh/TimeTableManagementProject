@@ -41,6 +41,7 @@ import "react-datepicker/dist/react-datepicker.css";
 import { format, parse } from "date-fns";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 export default function ReplaceLecture() {
   const days = [
@@ -50,14 +51,6 @@ export default function ReplaceLecture() {
     { value: "thu", label: "Thursday" },
     { value: "fri", label: "Friday" },
     { value: "sat", label: "Saturday" },
-  ];
-
-  const timeSlots = [
-    { value: 0, label: "9:00 AM - 10:00 AM" },
-    { value: 1, label: "10:00 AM - 11:00 AM" },
-    { value: 2, label: "11:45 AM - 12:45 PM" },
-    { value: 3, label: "12:45 PM - 1:45 PM" },
-    { value: 4, label: "2:00 PM - 3:00 PM" },
   ];
 
   // Get today's date and day
@@ -87,6 +80,11 @@ export default function ReplaceLecture() {
     branch: "CSE",
     lec_no: "",
   });
+  const { timeSlots: settingsSlots } = useTimetableSettings(formData.branch, formData.sem);
+  const timeSlots = settingsSlots.map((slot) => ({
+    value: slot.index,
+    label: slot.time || slot.label,
+  }));
 
   //token declared
   const token = localStorage.getItem("token");
@@ -884,14 +882,11 @@ Status: Successfully Completed`;
 
   const branchOptions = ["CSE", "CSE(AIML)", "DS", "ECE", "EEE", "ME", "CE"];
 
-  // Generate time slot options (1-5 as requested)
-  const timeSlotOptions = [
-    { value: 0, label: "Study Session 1" },
-    { value: 1, label: "Study Session 2" },
-    { value: 2, label: "Study Session 3" },
-    { value: 3, label: "Study Session 4" },
-    { value: 4, label: "Study Session 5" },
-  ];
+  // Time slot options follow the configured slots per day
+  const timeSlotOptions = settingsSlots.map((slot) => ({
+    value: slot.index,
+    label: `Study Session ${slot.index + 1}`,
+  }));
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-blue-50 p-4 md:p-6">
@@ -1289,7 +1284,7 @@ Status: Successfully Completed`;
                   ) : (
                     <PenTool className="w-5 h-5" />
                   )}
-                  {isFetchingFaculty ? "Fetching..." : "Find Available Tutors"}
+                  {isFetchingFaculty ? "Fetching..." : "Replace"}
                 </button>
 
                 <button
@@ -1313,7 +1308,7 @@ Status: Successfully Completed`;
                   ) : (
                     <GitBranch className="w-5 h-5" />
                   )}
-                  {isFetchingOptions ? "Loading..." : "Find Reschedule Options"}
+                  {isFetchingOptions ? "Loading..." : "Rearrange"}
                 </button>
 
                 <button
@@ -1392,7 +1387,7 @@ Status: Successfully Completed`;
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-violet-900">
-                      Available Tutors ({availableFaculty.length})
+                      Replace Options ({availableFaculty.length})
                     </h2>
                     <p className="text-sm text-violet-700">
                       Select a tutor to assign to this study session
@@ -1503,7 +1498,7 @@ Status: Successfully Completed`;
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-indigo-900">
-                      Reschedule Options ({rearrangeOptions.length})
+                      Rearrange Options ({rearrangeOptions.length})
                     </h2>
                     <p className="text-sm text-indigo-700">
                       Select a swap option to execute the reschedule
@@ -1557,10 +1552,14 @@ Status: Successfully Completed`;
                               <span className="text-gray-600">Moves from:</span>
                               <span className="px-2 py-0.5 bg-red-100 text-red-700 rounded text-xs font-medium border border-red-200">
                                 {option.primary_faculty.current_class}
+                                {option.primary_faculty.current_subject_code &&
+                                  ` (${option.primary_faculty.current_subject_slug})`}
                               </span>
                               <ArrowRight className="w-4 h-4 text-gray-400" />
                               <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded text-xs font-medium border border-emerald-200">
                                 {option.primary_faculty.new_class}
+                                {option.primary_faculty.new_subject_code &&
+                                  ` (${option.primary_faculty.new_subject_slug})`}
                               </span>
                             </div>
                           </div>
@@ -1583,6 +1582,8 @@ Status: Successfully Completed`;
                               <span className="text-gray-600">Takes over:</span>
                               <span className="px-2 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-medium border border-blue-200">
                                 {option.secondary_faculty.takes_over}
+                                {option.secondary_faculty.takes_over_subject_code &&
+                                  ` (${option.secondary_faculty.takes_over_subject_slug})`}
                               </span>
                             </div>
                           </div>
@@ -1649,11 +1650,11 @@ Status: Successfully Completed`;
               <div className="p-2 bg-violet-100 rounded-lg border border-violet-200">
                 <PenTool className="w-5 h-5 text-violet-600" />
               </div>
-              <h3 className="font-bold text-violet-900">Select Tutor</h3>
+              <h3 className="font-bold text-violet-900">Replace</h3>
             </div>
             <p className="text-violet-800 text-sm mb-4">
-              View all available tutors and manually select who you want to
-              assign to the study session.
+              Lists every allowed tutor who is free at this slot on the selected
+              date. Pick one and assign them to this lecture.
             </p>
             <ul className="space-y-2 text-violet-700 text-sm">
               <li className="flex items-start gap-2">
@@ -1679,8 +1680,8 @@ Status: Successfully Completed`;
               <h3 className="font-bold text-blue-900">Auto Schedule</h3>
             </div>
             <p className="text-blue-800 text-sm mb-4">
-              Automatically find and assign the first available tutor from the
-              allowed list.
+              Auto Schedule assigns the first free tutor. Auto Reschedule does the
+              same, and if nobody is free it applies the first rearrange option.
             </p>
             <ul className="space-y-2 text-blue-700 text-sm">
               <li className="flex items-start gap-2">
@@ -1703,11 +1704,11 @@ Status: Successfully Completed`;
               <div className="p-2 bg-indigo-100 rounded-lg border border-indigo-200">
                 <GitBranch className="w-5 h-5 text-indigo-600" />
               </div>
-              <h3 className="font-bold text-indigo-900">Reschedule Options</h3>
+              <h3 className="font-bold text-indigo-900">Rearrange</h3>
             </div>
             <p className="text-indigo-800 text-sm mb-4">
-              View all possible session swaps and choose the best reschedule
-              option.
+              Lists every swap where a tutor busy in another class moves here and
+              a free tutor takes over that class. Pick one and execute it.
             </p>
             <ul className="space-y-2 text-indigo-700 text-sm">
               <li className="flex items-start gap-2">

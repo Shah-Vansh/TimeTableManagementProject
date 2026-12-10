@@ -41,9 +41,21 @@ import {
   ClipboardList,
   StickyNote,
   Highlighter,
+  Settings,
+  Save,
+  Loader2,
+  AlertCircle,
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import {
+  useTimetableSettings,
+  updateTimetableSettings,
+  classSlotsKey,
+} from "../configs/timetableSettings";
+
+const MIN_SLOTS_PER_DAY = 1;
+const MAX_SLOTS_PER_DAY = 12;
 
 function Dashboard() {
   const navigate = useNavigate();
@@ -70,6 +82,157 @@ function Dashboard() {
   };
 
   const token = localStorage.getItem("token");
+
+  // Admin check (from the logged-in user's profile)
+  const [isAdmin, setIsAdmin] = useState(false);
+
+  // Timetable settings (admin only)
+  const { settings: timetableSettings, reload: reloadTimetableSettings } =
+    useTimetableSettings();
+  const [slotsPerDayInput, setSlotsPerDayInput] = useState("");
+  const [slotTimesInput, setSlotTimesInput] = useState([]);
+  // Slots used by each branch + semester: { "CSE|3": "6" } (empty = all slots)
+  const [classSlotsInput, setClassSlotsInput] = useState({});
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [settingsErrors, setSettingsErrors] = useState([]);
+
+  // Keep the form in sync with the saved settings
+  useEffect(() => {
+    if (!timetableSettings) return;
+    setSlotsPerDayInput(String(timetableSettings.slots_per_day));
+    setSlotTimesInput(
+      Array.from(
+        { length: timetableSettings.slots_per_day },
+        (_, i) => timetableSettings.slot_times?.[i] || ""
+      )
+    );
+    setClassSlotsInput(
+      Object.fromEntries(
+        Object.entries(timetableSettings.class_slots || {}).map(([key, value]) => [
+          key,
+          String(value),
+        ])
+      )
+    );
+  }, [timetableSettings]);
+
+  const fetchIsAdmin = async () => {
+    try {
+      const res = await api.get("/api/user/profile", {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      setIsAdmin(Boolean(res.data?.success && res.data.faculty?.isAdmin));
+    } catch (err) {
+      console.error("Failed to fetch profile", err);
+      setIsAdmin(false);
+    }
+  };
+
+  const parsedSlotsPerDay = /^\d+$/.test(slotsPerDayInput.trim())
+    ? parseInt(slotsPerDayInput.trim(), 10)
+    : NaN;
+  const isSlotsPerDayValid =
+    parsedSlotsPerDay >= MIN_SLOTS_PER_DAY &&
+    parsedSlotsPerDay <= MAX_SLOTS_PER_DAY;
+
+  // Change slot count and resize the time inputs list
+  const handleSlotsPerDayChange = (value) => {
+    setSlotsPerDayInput(value);
+    setSettingsErrors([]);
+    const count = /^\d+$/.test(value.trim()) ? parseInt(value.trim(), 10) : NaN;
+    if (count >= MIN_SLOTS_PER_DAY && count <= MAX_SLOTS_PER_DAY) {
+      setSlotTimesInput((prev) =>
+        Array.from(
+          { length: count },
+          (_, i) => prev[i] ?? timetableSettings?.slot_times?.[i] ?? ""
+        )
+      );
+    }
+  };
+
+  const handleClassSlotsChange = (branchName, semester, value) => {
+    setSettingsErrors([]);
+    setClassSlotsInput((prev) => ({
+      ...prev,
+      [classSlotsKey(branchName, semester)]: value,
+    }));
+  };
+
+  // Only filled cells are sent; each must be 1..slots per day
+  const buildClassSlotsPayload = () => {
+    const payload = {};
+    const invalid = [];
+    Object.entries(classSlotsInput).forEach(([key, value]) => {
+      const text = String(value ?? "").trim();
+      if (text === "") return;
+      const number = /^\d+$/.test(text) ? parseInt(text, 10) : NaN;
+      if (number >= MIN_SLOTS_PER_DAY && number <= parsedSlotsPerDay) {
+        payload[key] = number;
+      } else {
+        invalid.push(key.replace("|", " Sem "));
+      }
+    });
+    return { payload, invalid };
+  };
+
+  const handleSlotTimeChange = (index, value) => {
+    setSlotTimesInput((prev) =>
+      prev.map((time, i) => (i === index ? value : time))
+    );
+  };
+
+  const handleSaveTimetableSettings = async () => {
+    if (!isSlotsPerDayValid) {
+      showAlert(
+        "Invalid slots per day",
+        `Enter a whole number from ${MIN_SLOTS_PER_DAY} to ${MAX_SLOTS_PER_DAY}.`,
+        "error"
+      );
+      return;
+    }
+
+    const { payload: classSlots, invalid } = buildClassSlotsPayload();
+    if (invalid.length > 0) {
+      showAlert(
+        "Invalid slots per branch / semester",
+        `Use a whole number from ${MIN_SLOTS_PER_DAY} to ${parsedSlotsPerDay} (or leave empty) for: ${invalid.join(", ")}`,
+        "error"
+      );
+      return;
+    }
+
+    setIsSavingSettings(true);
+    setSettingsErrors([]);
+    try {
+      await updateTimetableSettings({
+        slots_per_day: parsedSlotsPerDay,
+        slot_times: slotTimesInput
+          .slice(0, parsedSlotsPerDay)
+          .map((time) => time.trim()),
+        class_slots: classSlots,
+      });
+      await reloadTimetableSettings(false);
+      showAlert(
+        "Timetable settings saved",
+        `${parsedSlotsPerDay} lecture slots per day are now used on every timetable page.`,
+        "success"
+      );
+    } catch (err) {
+      console.error("Failed to save timetable settings", err);
+      const message =
+        err.response?.data?.message ||
+        err.response?.data?.error ||
+        err.message ||
+        "Something went wrong";
+      const errors = err.response?.data?.errors;
+      if (Array.isArray(errors)) setSettingsErrors(errors);
+      showAlert("Failed to save timetable settings", message, "error");
+    } finally {
+      setIsSavingSettings(false);
+    }
+  };
 
   // Aggregate timetables by branch
   const aggregateByBranch = (timetables) => {
@@ -228,6 +391,7 @@ function Dashboard() {
 
   useEffect(() => {
     fetchTimetables();
+    fetchIsAdmin();
   }, []);
 
   useEffect(() => {
@@ -1020,6 +1184,176 @@ function Dashboard() {
                   <Plus className="w-5 h-5 mr-2 group-hover:rotate-90 transition-transform" />
                   Create Study Section
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* Timetable Settings (admin only) */}
+          {isAdmin && (
+            <div className="mt-12 bg-white rounded-2xl p-8 border-2 border-indigo-200 shadow-sm relative overflow-hidden">
+              <div className="absolute left-0 top-0 bottom-0 w-2 bg-gradient-to-b from-indigo-400 to-indigo-300"></div>
+              <div className="relative">
+                <h3 className="font-bold text-indigo-900 mb-2 flex items-center gap-3 text-lg">
+                  <div className="p-2 bg-gradient-to-br from-indigo-100 to-indigo-200 rounded-lg">
+                    <Settings className="w-5 h-5 text-indigo-700" />
+                  </div>
+                  Timetable settings
+                </h3>
+                <p className="text-sm text-gray-600 mb-6 flex items-start gap-2">
+                  <Info className="w-4 h-4 text-indigo-500 mt-0.5 flex-shrink-0" />
+                  Slots per day is the number of periods in the college day; slot
+                  N is the same time for every class. Each branch + semester can
+                  use only its first N periods (leave empty to use all). Slots
+                  that still hold saved lectures cannot be removed.
+                </p>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-indigo-600" />
+                      Slots per day
+                    </label>
+                    <input
+                      type="number"
+                      min={MIN_SLOTS_PER_DAY}
+                      max={MAX_SLOTS_PER_DAY}
+                      step="1"
+                      value={slotsPerDayInput}
+                      onChange={(e) => handleSlotsPerDayChange(e.target.value)}
+                      className={`w-full px-4 py-2.5 bg-white border rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 ${
+                        isSlotsPerDayValid ? "border-gray-300" : "border-rose-400"
+                      }`}
+                    />
+                    <p className="text-xs text-gray-500 mt-2">
+                      Between {MIN_SLOTS_PER_DAY} and {MAX_SLOTS_PER_DAY}{" "}
+                      lectures per day
+                    </p>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
+                      <Clock className="w-4 h-4 text-indigo-600" />
+                      Slot times
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {slotTimesInput.map((time, index) => (
+                        <div key={index} className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-gray-600 w-20 flex-shrink-0">
+                            Lecture {index + 1}
+                          </span>
+                          <input
+                            type="text"
+                            value={time}
+                            onChange={(e) =>
+                              handleSlotTimeChange(index, e.target.value)
+                            }
+                            placeholder="e.g., 9:00 - 10:00"
+                            className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-8">
+                  <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
+                    <Layers className="w-4 h-4 text-indigo-600" />
+                    Slots used per branch and semester
+                  </label>
+                  <div className="overflow-x-auto">
+                    <table className="min-w-full text-sm border border-gray-200 rounded-lg">
+                      <thead className="bg-indigo-50">
+                        <tr>
+                          <th className="px-3 py-2 text-left font-medium text-gray-700">
+                            Branch
+                          </th>
+                          {[1, 2, 3, 4, 5, 6, 7, 8].map((semester) => (
+                            <th
+                              key={semester}
+                              className="px-2 py-2 text-center font-medium text-gray-700"
+                            >
+                              Sem {semester}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {branches.map((branchName) => (
+                          <tr key={branchName} className="border-t border-gray-200">
+                            <td className="px-3 py-2 font-medium text-gray-800 whitespace-nowrap">
+                              {branchName}
+                            </td>
+                            {[1, 2, 3, 4, 5, 6, 7, 8].map((semester) => (
+                              <td key={semester} className="px-1 py-1 text-center">
+                                <input
+                                  type="number"
+                                  min={MIN_SLOTS_PER_DAY}
+                                  max={isSlotsPerDayValid ? parsedSlotsPerDay : MAX_SLOTS_PER_DAY}
+                                  step="1"
+                                  value={
+                                    classSlotsInput[classSlotsKey(branchName, semester)] ?? ""
+                                  }
+                                  onChange={(e) =>
+                                    handleClassSlotsChange(branchName, semester, e.target.value)
+                                  }
+                                  placeholder={isSlotsPerDayValid ? String(parsedSlotsPerDay) : ""}
+                                  className="w-14 px-2 py-1.5 bg-white border border-gray-300 rounded-md text-center focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                                />
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-2">
+                    Empty cell = the class uses all {isSlotsPerDayValid ? parsedSlotsPerDay : ""}{" "}
+                    slots.
+                  </p>
+                </div>
+
+                {settingsErrors.length > 0 && (
+                  <div className="mt-6 p-4 bg-gradient-to-r from-rose-50 to-rose-100/50 rounded-xl border-2 border-rose-200">
+                    <p className="font-medium text-rose-800 mb-2 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4" />
+                      These saved lectures would be dropped:
+                    </p>
+                    <ul className="list-disc list-inside space-y-1 text-sm text-rose-700">
+                      {settingsErrors.map((error, index) => (
+                        <li key={index}>
+                          {typeof error === "string"
+                            ? error
+                            : JSON.stringify(error)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="mt-6 flex justify-end">
+                  <button
+                    onClick={handleSaveTimetableSettings}
+                    disabled={isSavingSettings || !isSlotsPerDayValid}
+                    className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-lg font-medium transition-all duration-300 shadow-sm ${
+                      isSavingSettings || !isSlotsPerDayValid
+                        ? "bg-gradient-to-r from-gray-100 to-gray-50 text-gray-400 border border-gray-200 cursor-not-allowed"
+                        : "bg-gradient-to-r from-indigo-600 to-indigo-700 text-white hover:from-indigo-700 hover:to-indigo-800 hover:shadow-md"
+                    }`}
+                  >
+                    {isSavingSettings ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        Saving...
+                      </>
+                    ) : (
+                      <>
+                        <Save className="w-4 h-4" />
+                        Save Settings
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           )}

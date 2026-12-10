@@ -64,6 +64,7 @@ export default function Faculties() {
   // New faculty form state
   const [newFacultyId, setNewFacultyId] = useState("");
   const [newFacultyName, setNewFacultyName] = useState("");
+  const [newFacultyMaxWeekly, setNewFacultyMaxWeekly] = useState("");
   const [isCreatingFaculty, setIsCreatingFaculty] = useState(false);
   const [createFacultyError, setCreateFacultyError] = useState("");
 
@@ -240,6 +241,21 @@ export default function Faculties() {
   };
 
   /* =======================
+     WEEKLY LECTURE LIMIT HELPERS
+  ======================= */
+  // "" -> null (no limit); otherwise a non-negative whole number, or undefined when invalid
+  const parseMaxWeekly = (value) => {
+    const text = String(value ?? "").trim();
+    if (text === "") return null;
+    if (!/^\d+$/.test(text)) return undefined;
+    return parseInt(text, 10);
+  };
+
+  const hasWeeklyLimit = (faculty) =>
+    faculty?.max_weekly_lectures !== null &&
+    faculty?.max_weekly_lectures !== undefined;
+
+  /* =======================
      HANDLE FILTER CHANGE
   ======================= */
   const handleFilterChange = (filterId) => {
@@ -270,6 +286,14 @@ export default function Faculties() {
       return;
     }
 
+    const maxWeeklyLectures = parseMaxWeekly(newFacultyMaxWeekly);
+    if (maxWeeklyLectures === undefined) {
+      setCreateFacultyError(
+        "Max lectures per week must be a whole number of 0 or more (leave empty for no limit)"
+      );
+      return;
+    }
+
     setIsCreatingFaculty(true);
     setCreateFacultyError("");
 
@@ -279,6 +303,7 @@ export default function Faculties() {
         {
           id: newFacultyId.trim(),
           name: newFacultyName.trim(),
+          max_weekly_lectures: maxWeeklyLectures,
         },
         {
           headers: {
@@ -302,6 +327,7 @@ export default function Faculties() {
 
         setNewFacultyId("");
         setNewFacultyName("");
+        setNewFacultyMaxWeekly("");
         setCreateFacultyError("");
 
         fetchFaculties();
@@ -321,7 +347,7 @@ export default function Faculties() {
         error.response?.data?.error ||
         error.message ||
         "Something went wrong";
-      showAlert("Error creating faculty", message, "error");
+      showAlert("error", "Failed to create tutor", message);
       setCreateFacultyError(
         error.response?.data?.error ||
           "Failed to create tutor. Please try again."
@@ -605,6 +631,7 @@ Generated on: ${new Date().toLocaleString()}
   const resetNewFacultyForm = () => {
     setNewFacultyId("");
     setNewFacultyName("");
+    setNewFacultyMaxWeekly("");
     setCreateFacultyError("");
   };
 
@@ -841,6 +868,26 @@ Generated on: ${new Date().toLocaleString()}
                   />
                   <p className="text-xs text-gray-500 mt-2">
                     Full name of the tutor
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-bold text-gray-700 mb-2 flex items-center gap-2">
+                    <Clock className="w-4 h-4" />
+                    Max lectures per week
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={newFacultyMaxWeekly}
+                    onChange={(e) => setNewFacultyMaxWeekly(e.target.value)}
+                    placeholder="e.g., 20 (leave empty for no limit)"
+                    className="w-full px-4 py-2.5 bg-white border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                  />
+                  <p className="text-xs text-gray-500 mt-2">
+                    The timetable generator will not assign more lectures per
+                    week than this. Leave empty for no limit.
                   </p>
                 </div>
               </div>
@@ -1323,7 +1370,7 @@ Generated on: ${new Date().toLocaleString()}
                       </div>
                     </div>
 
-                    <div className="px-4 pb-4 ml-2">
+                    <div className="px-4 pb-4 ml-2 space-y-1.5">
                       <div className="text-xs text-gray-500 flex items-center gap-2">
                         <Building className="w-3 h-3" />
                         <span>
@@ -1331,6 +1378,24 @@ Generated on: ${new Date().toLocaleString()}
                           {stats.isActive
                             ? "Currently Teaching"
                             : "Available for Study Groups"}
+                        </span>
+                      </div>
+                      <div
+                        className={`text-xs flex items-center gap-2 ${
+                          hasWeeklyLimit(faculty) &&
+                          stats.weeklyHours > faculty.max_weekly_lectures
+                            ? "text-red-600 font-bold"
+                            : hasWeeklyLimit(faculty) &&
+                              stats.weeklyHours === faculty.max_weekly_lectures
+                            ? "text-amber-600 font-bold"
+                            : "text-gray-500"
+                        }`}
+                      >
+                        <Clock className="w-3 h-3" />
+                        <span>
+                          {hasWeeklyLimit(faculty)
+                            ? `Weekly limit: ${stats.weeklyHours} / ${faculty.max_weekly_lectures} lectures used`
+                            : `No weekly limit (${stats.weeklyHours} lectures/week)`}
                         </span>
                       </div>
                     </div>

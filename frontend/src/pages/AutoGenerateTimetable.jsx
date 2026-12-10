@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 function AutoGenerateTimetable() {
   const navigate = useNavigate();
@@ -54,6 +55,9 @@ function AutoGenerateTimetable() {
   const [rooms, setRooms] = useState([""]);
   const [lecturesPerDay, setLecturesPerDay] = useState(4);
   const [maxFreeLectures, setMaxFreeLectures] = useState(6);
+  const { timeSlots: configuredSlots, slotsPerDay } = useTimetableSettings(branch, sem);
+  // Never ask for more lectures per day than the configured slots per day
+  const effectiveLecturesPerDay = Math.min(lecturesPerDay, slotsPerDay);
   const [subjects, setSubjects] = useState([
     {
       subject_name: "",
@@ -191,7 +195,7 @@ function AutoGenerateTimetable() {
         sem: parseInt(sem),
         rooms: rooms.filter(room => room.trim()),
         subjects,
-        lectures_per_day: lecturesPerDay,
+        lectures_per_day: effectiveLecturesPerDay,
         max_valid_free_lectures: maxFreeLectures,
       };
 
@@ -210,14 +214,22 @@ function AutoGenerateTimetable() {
           "success"
         );
       } else {
-        showAlert("Generation Failed", res.data.errors?.join(", ") || "Unknown error", "error");
+        showAlert(
+          "Generation Failed",
+          res.data.errors?.join(", ") || res.data.error || "Unknown error",
+          "error"
+        );
         if (res.data.partial_timetable) {
           setGeneratedTimetable(res.data);
         }
       }
     } catch (err) {
       console.error("Generation error:", err);
-      const message = err.response?.data?.error || err.response?.data?.errors?.join(", ") || err.message;
+      const data = err.response?.data;
+      const message =
+        (Array.isArray(data?.errors) && data.errors.length > 0
+          ? data.errors.join(", ")
+          : data?.error) || err.message;
       showAlert("Generation Failed", message, "error");
     } finally {
       setLoading(false);
@@ -244,7 +256,7 @@ function AutoGenerateTimetable() {
     if (!generatedTimetable?.class_timetable) return null;
 
     const days = ["mon", "tue", "wed", "thu", "fri", "sat"];
-    const timeSlots = Array.from({ length: 8 }, (_, i) => `Time Slot ${i + 1}`);
+    const timeSlots = configuredSlots.map((slot) => slot.value);
 
     return (
       <div className="overflow-x-auto">
@@ -269,7 +281,7 @@ function AutoGenerateTimetable() {
                 </td>
                 {days.map((day) => {
                   const lecture = generatedTimetable.class_timetable[day]?.[slotIndex];
-                  const isFree = lecture === "free";
+                  const isFree = !lecture || lecture === "free";
                   return (
                     <td key={`${day}-${slotIndex}`} className="p-4 border-b border-gray-100">
                       {isFree ? (
@@ -595,17 +607,17 @@ function AutoGenerateTimetable() {
                       <input
                         type="range"
                         min="1"
-                        max="8"
-                        value={lecturesPerDay}
+                        max={slotsPerDay}
+                        value={effectiveLecturesPerDay}
                         onChange={(e) => setLecturesPerDay(parseInt(e.target.value))}
                         className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer"
                       />
                       <div className="flex justify-between mt-2">
                         <span className="text-sm text-gray-600">1</span>
                         <span className="text-sm font-medium text-indigo-600">
-                          {lecturesPerDay} lectures/day
+                          {effectiveLecturesPerDay} lectures/day
                         </span>
-                        <span className="text-sm text-gray-600">8</span>
+                        <span className="text-sm text-gray-600">{slotsPerDay}</span>
                       </div>
                     </div>
 

@@ -1,5 +1,6 @@
 from flask import Blueprint, request, jsonify
 from app.database.mongo import db
+from app.utils.timetable_settings import get_slots_per_day, get_time_slot_keys
 from datetime import datetime
 from app.utils.telegram_messanger import send_telegram_message
 from bson import ObjectId
@@ -18,14 +19,6 @@ DAYS_MAP = {
     "Saturday": "sat",
 }
 
-TOTAL_SLOTS = 5
-TIME_SLOT_KEYS = [
-    "Time Slot 1",
-    "Time Slot 2",
-    "Time Slot 3",
-    "Time Slot 4",
-    "Time Slot 5"
-]
 
 
 # ===============================
@@ -109,19 +102,149 @@ def assign_temp(fac_id, day, lec_no, assignment, selected_date):
         }
     )
 
-def replace_lecture_helper(selected_date, day, class_name, sem, branch, lec_no):
+def class_prefix(branch, class_name, sem):
+    return f"{branch}-{class_name}-Sem{sem}-"
+
+
+def find_class_doc(branch, class_name, sem):
     class_doc = db.classwise_faculty.find_one(
         {"class": class_name, "sem": sem, "branch": branch}
     )
+    if class_doc is None and isinstance(sem, str) and sem.isdigit():
+        class_doc = db.classwise_faculty.find_one(
+            {"class": class_name, "sem": int(sem), "branch": branch}
+        )
+    return class_doc
 
-    if not class_doc:
-        return {"success": False}
 
+def get_class_lecture(branch, class_name, sem, day, lec_no):
+    """Find the permanent lecture of a class at a slot -> {faculty_id, lecture} or None"""
+    slot_str = f"{class_prefix(branch, class_name, sem)}Time Slot {lec_no + 1}"
+
+    for faculty in db.faculty_timetable.find({}, {"timetable": 1}):
+        slots = (faculty.get("timetable") or {}).get(day) or []
+        if 0 <= lec_no < len(slots):
+            lecture = slots[lec_no]
+            if isinstance(lecture, str) and (lecture == slot_str or lecture.startswith(slot_str + "-")):
+                return {"faculty_id": faculty["_id"], "lecture": lecture}
+    return None
+
+
+def find_class_slot_change(branch, class_name, sem, lec_no, target_date):
+    """Temp change already made for this class slot on this date (or None)"""
+    prefix = class_prefix(branch, class_name, sem)
+    for change in db.temp_faculty_timetable.find({"date": target_date, "lec_no": lec_no}):
+        if str(change.get("assigned_to", "")).startswith(prefix):
+            return change
+    return None
+
+
+def has_temp_assignment(fac_id, day, lec_no, target_date):
+    return (
+        db.temp_faculty_timetable.find_one(
+            {"faculty_id": fac_id, "date": target_date, "day": day, "lec_no": lec_no}
+        )
+        is not None
+    )
+
+
+def list_free_faculty(class_doc, day, lec_no, target_date, exclude=None):
+    """All allowed faculty of a class who are free at the slot on the date"""
+    free = []
     for fac_id in class_doc.get("allowed_faculty", []):
-        if is_faculty_free(fac_id, day, lec_no, selected_date):
-            return {"success": True, "assigned_faculty": fac_id}
+        if fac_id == exclude:
+            continue
+        if is_faculty_free(fac_id, day, lec_no, target_date):
+            free.append(fac_id)
+    return free
 
-    return {"success": False}
+
+def parse_occupied_lecture(lecture):
+    """'branch-class-SemX-Time Slot N[-subject-room]' -> dict or None"""
+    parts = lecture.split("-")
+    if len(parts) < 4 or not parts[2].startswith("Sem"):
+        return None
+    try:
+        sem = int(parts[2].replace("Sem", ""))
+    except ValueError:
+        return None
+    return {"branch": parts[0], "class": parts[1], "sem": sem}
+
+
+def get_telegram_chat_ids(class_doc):
+    chat_ids = (class_doc or {}).get("telegram_chat_ids", [])
+    if isinstance(chat_ids, str):
+        return [chat_ids] if chat_ids.strip() else []
+    return chat_ids or []
+
+
+def subject_info_for(lecture):
+    code = extract_subject_code_from_assignment(lecture) if lecture and len(lecture.split("-")) >= 6 else None
+    info = get_subject_info_from_code(code) if code else {"name": "Subject Not Found", "slug": "N/A"}
+    return code, info
+
+
+def read_swap_request(data, extra_fields=()):
+    """Common request fields for replace / rearrange -> (params, error_response)"""
+    if not isinstance(data, dict):
+        return None, (jsonify({"success": False, "message": "Request body is required"}), 400)
+
+    params = {
+        "date":   data.get("date"),
+        "day":    data.get("day"),
+        "class":  data.get("class"),
+        "sem":    data.get("sem"),
+        "branch": data.get("branch"),
+        "lec_no": data.get("lec_no"),
+    }
+    for field in extra_fields:
+        params[field] = data.get(field)
+
+    missing = [k for k, v in params.items() if v is None or v == ""]
+    if missing:
+        return None, (
+            jsonify({"success": False, "message": f"Missing fields: {', '.join(missing)}"}),
+            400,
+        )
+
+    try:
+        params["lec_no"] = int(params["lec_no"])
+    except (TypeError, ValueError):
+        return None, (jsonify({"success": False, "message": "lec_no must be an integer"}), 400)
+
+    if params["lec_no"] < 0 or params["lec_no"] >= get_slots_per_day():
+        return None, (jsonify({"success": False, "message": "Invalid lecture number"}), 400)
+
+    return params, None
+
+
+def load_target_slot(params):
+    """Class doc + its lecture at the slot, refusing slots already changed -> (class_doc, class_lecture, error_response)"""
+    branch, class_name, sem = params["branch"], params["class"], params["sem"]
+
+    class_doc = find_class_doc(branch, class_name, sem)
+    if not class_doc:
+        return None, None, (jsonify({"success": False, "message": "Class not found"}), 404)
+
+    class_lecture = get_class_lecture(branch, class_name, sem, params["day"], params["lec_no"])
+    if not class_lecture:
+        return None, None, (
+            jsonify({"success": False, "message": "No lecture is scheduled for this class at this slot"}),
+            404,
+        )
+
+    change = find_class_slot_change(branch, class_name, sem, params["lec_no"], params["date"])
+    if change:
+        return None, None, (
+            jsonify({
+                "success": False,
+                "message": f"This lecture is already changed on {params['date']} "
+                           f"(assigned to {change.get('faculty_id')}). Delete that change first.",
+            }),
+            409,
+        )
+
+    return class_doc, class_lecture, None
 
 def extract_subject_code_from_assignment(assignment):
     """Extract subject code from assignment string like 'CSE(AIML)-D1-Sem6-Time Slot 1-CS601-101'"""
@@ -198,387 +321,213 @@ def get_subject_code_for_class(class_name, sem, branch, day, lec_no, faculty_id=
 
 # POST: /api/assign-faculty/
 def assign_faculty():
-    """Assign a selected faculty to the lecture slot"""
+    """Replace: assign the selected free faculty to the lecture slot on a date"""
     if request.method == "OPTIONS":
         return "", 200
 
-    data = request.get_json()
+    params, error = read_swap_request(request.get_json(silent=True), ("faculty_id",))
+    if error:
+        return error
 
-    day = data.get("day")
-    class_name = data.get("class")
-    sem = data.get("sem")
-    branch = data.get("branch")
-    lec_no = data.get("lec_no")
-    faculty_id = data.get("faculty_id")
-    target_date = data.get("date")  # Get date from frontend
+    return assign_faculty_to_slot(params)
 
-    if not all(
-        [day, class_name, sem, branch, lec_no is not None, faculty_id, target_date]
-    ):
-        return (
-            jsonify({"success": False, "message": "Missing fields (including date)"}),
-            400,
-        )
 
-    lec_no = int(lec_no)
+def assign_faculty_to_slot(params):
+    """Validate and save one replace (used by manual and auto replace)"""
+    day, class_name, sem, branch = params["day"], params["class"], params["sem"], params["branch"]
+    lec_no, faculty_id, target_date = params["lec_no"], params["faculty_id"], params["date"]
 
-    # Verify the class exists
-    class_doc = db.classwise_faculty.find_one(
-        {"class": class_name, "sem": sem, "branch": branch}
-    )
+    class_doc, class_lecture, error = load_target_slot(params)
+    if error:
+        return error
 
-    if not class_doc:
-        return jsonify({"success": False, "message": "Class not found"}), 404
-
-    # Verify faculty is in allowed list
     if faculty_id not in class_doc.get("allowed_faculty", []):
         return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "Faculty not in allowed list for this class",
-                }
-            ),
+            jsonify({"success": False, "message": "Faculty not in allowed list for this class"}),
             403,
         )
 
-    # Double-check faculty is still free
     if not is_faculty_free(faculty_id, day, lec_no, target_date):
         return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "Faculty is no longer available (may have been assigned to another lecture)",
-                }
-            ),
+            jsonify({
+                "success": False,
+                "message": "Faculty is no longer available (may have been assigned to another lecture)",
+            }),
             409,
         )
 
-    # Get subject code for this class from original timetable
-    subject_code = get_subject_code_for_class(class_name, sem, branch, day, lec_no, faculty_id)
-    
-    # Get subject info (name and slug) from subjects collection
-    subject_info = get_subject_info_from_code(subject_code) if subject_code else {"name": "Subject Not Found", "slug": "N/A"}
+    # The class keeps its own lecture (subject + room), only the faculty changes
+    assignment = class_lecture["lecture"]
+    subject_code, subject_info = subject_info_for(assignment)
     subject_slug = subject_info["slug"]
-    
-    # Get room number (default to 101 if not found)
-    room = get_room_number_from_assignment(f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{subject_code if subject_code else 'UNKNOWN'}-101")
-    
-    # STORE IN TEMP TIMETABLE with subject code and room
-    assignment = f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{subject_code if subject_code else 'UNKNOWN'}-{room}"
-    db.temp_faculty_timetable.insert_one(
-        {
-            "faculty_id": faculty_id,
-            "date": target_date,
-            "day": day,
-            "lec_no": lec_no,
-            "assigned_to": assignment,
-        }
-    )
+    room = get_room_number_from_assignment(assignment)
 
-    # Get faculty name for confirmation message
-    faculty_doc = db.faculty_timetable.find_one({"_id": faculty_id})
-    faculty_name = faculty_doc.get("name", faculty_id) if faculty_doc else faculty_id
+    assign_temp(faculty_id, day, lec_no, assignment, target_date)
 
-    # Format the date for display
+    faculty_name, faculty_chat_id = get_faculty_info(faculty_id)
+
     try:
-        date_obj = datetime.fromisoformat(target_date)
-        formatted_date = date_obj.strftime("%d/%m/%Y")
-    except:
+        formatted_date = datetime.fromisoformat(target_date).strftime("%d/%m/%Y")
+    except (TypeError, ValueError):
         formatted_date = target_date
-    
+
     message = (
         f"@ {branch}_{class_name}\t"
         f"Change in Lecture\n\n"
         f"Date: {formatted_date}\n\n"
         f"Lecture no.: {lec_no+1}\n\n"
-        f"Subject: {subject_slug}\n\n"  # Show subject slug instead of full name
+        f"Subject: {subject_slug}\n\n"
         f"Faculty: {faculty_id}\n\n"
         f"Location: Same as per timetable"
     )
 
-    # Get faculty's personal Telegram chat ID
-    faculty_chat_id = None
-    if faculty_doc:
-        faculty_chat_id = faculty_doc.get("telegram_chat_id")
-
-    # Get Telegram Chat IDs for this class
-    telegram_chat_ids = class_doc.get("telegram_chat_ids", [])
-
-    # Handle both old and new formats
-    if isinstance(telegram_chat_ids, str):
-        telegram_chat_ids = [telegram_chat_ids] if telegram_chat_ids.strip() else []
-    elif telegram_chat_ids is None:
-        telegram_chat_ids = []
-
     notification_result = send_telegram_notifications(
         class_message=message,
         faculty_message=message,
-        class_chat_ids=telegram_chat_ids,
+        class_chat_ids=get_telegram_chat_ids(class_doc),
         faculty_chat_id=faculty_chat_id,
         faculty_name=faculty_name,
     )
 
     return (
-        jsonify(
-            {
-                "success": True,
-                "assigned_faculty": faculty_id,
-                "faculty_name": faculty_name,
-                "subject_code": subject_code,
-                "subject_name": subject_info["name"],
-                "subject_slug": subject_slug,
-                "room": room,
-                "assignment": assignment,
-                "message": message,
-            }
-        ),
+        jsonify({
+            "success": True,
+            "type": "replaced",
+            "assigned_faculty": faculty_id,
+            "faculty_name": faculty_name,
+            "original_faculty": class_lecture["faculty_id"],
+            "subject_code": subject_code,
+            "subject_name": subject_info["name"],
+            "subject_slug": subject_slug,
+            "room": room,
+            "assignment": assignment,
+            "message": message,
+            "notification_result": notification_result,
+        }),
         200,
     )
-    
-# [Auto Replace]
-# POST,OPTIONS: /api/replace-lecture/
-def replace_lecture():
-    """Legacy endpoint - auto-assigns first available faculty"""
-    if request.method == "OPTIONS":
-        return "", 200
 
-    data = request.get_json()
-
-    day = data.get("day")
-    class_name = data.get("class")
-    sem = data.get("sem")
-    branch = data.get("branch")
-    lec_no = data.get("lec_no")
-    target_date = data.get("date")  # Get date from frontend
-
-    if not all([day, class_name, sem, branch, lec_no is not None, target_date]):
-        return (
-            jsonify({"success": False, "message": "Missing fields (including date)"}),
-            400,
-        )
-
-    lec_no = int(lec_no)
-
-    class_doc = db.classwise_faculty.find_one(
-        {"class": class_name, "sem": sem, "branch": branch}
-    )
-
-    if not class_doc:
-        return jsonify({"success": False, "message": "Class not found"}), 404
-
-    assigned_faculty = None
-    faculty_name = None
-
-    for fac_id in class_doc.get("allowed_faculty", []):
-
-        if not is_faculty_free(fac_id, day, lec_no, target_date):
-            continue
-
-        # Get subject code for this class from original timetable
-        subject_code = get_subject_code_for_class(class_name, sem, branch, day, lec_no, fac_id)
-        
-        # Get subject info (name and slug) from subjects collection
-        subject_info = get_subject_info_from_code(subject_code) if subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-        subject_slug = subject_info["slug"]
-        
-        # Get room number (default to 101 if not found)
-        room = get_room_number_from_assignment(f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{subject_code if subject_code else 'UNKNOWN'}-101")
-        
-        # STORE IN TEMP TIMETABLE (NOT PERMANENT) with subject code and room
-        assignment = f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{subject_code if subject_code else 'UNKNOWN'}-{room}"
-        db.temp_faculty_timetable.insert_one(
-            {
-                "faculty_id": fac_id,
-                "date": target_date,
-                "day": day,
-                "lec_no": lec_no,
-                "assigned_to": assignment,
-            }
-        )
-
-        # Get faculty name for confirmation message
-        faculty_doc = db.faculty_timetable.find_one({"_id": fac_id})
-        faculty_name = faculty_doc.get("name", fac_id) if faculty_doc else fac_id
-        assigned_faculty = fac_id
-
-        # Format the date for display
-        try:
-            date_obj = datetime.fromisoformat(target_date)
-            formatted_date = date_obj.strftime("%d/%m/%Y")
-        except:
-            formatted_date = target_date
-        
-        message = (
-            f"@ {branch}_{class_name}\t\n"
-            f"Change in Lecture\n\n"
-            f"Date: {formatted_date}\n\n"
-            f"Lecture no.: {lec_no+1}\n\n"
-            f"Subject: {subject_slug}\n\n"  # Show subject slug instead of full name
-            f"Faculty: {fac_id}\n\n"
-            f"Location: Same as per timetable"
-        )
-
-        # Get faculty's personal Telegram chat ID
-        faculty_chat_id = None
-        if faculty_doc:
-            faculty_chat_id = faculty_doc.get("telegram_chat_id")
-
-        # Get Telegram Chat IDs for this class
-        telegram_chat_ids = class_doc.get("telegram_chat_ids", [])
-
-        # Handle both old and new formats
-        if isinstance(telegram_chat_ids, str):
-            telegram_chat_ids = [telegram_chat_ids] if telegram_chat_ids.strip() else []
-        elif telegram_chat_ids is None:
-            telegram_chat_ids = []
-
-        notification_result = send_telegram_notifications(
-            class_message=message,
-            faculty_message=message,
-            class_chat_ids=telegram_chat_ids,
-            faculty_chat_id=faculty_chat_id,
-            faculty_name=faculty_name,
-        )
-        return (
-            jsonify(
-                {
-                    "success": True,
-                    "assigned_faculty": fac_id,
-                    "faculty_name": faculty_name,
-                    "subject_code": subject_code,
-                    "subject_name": subject_info["name"],
-                    "subject_slug": subject_slug,
-                    "room": room,
-                    "assignment": assignment,
-                    "telegram_chat_ids": telegram_chat_ids,
-                    "message": message,
-                    "sent_to": len(telegram_chat_ids) if telegram_chat_ids else 0,
-                }
-            ),
-            200,
-        )
-
-    return jsonify({"success": False, "message": "No faculty free"}), 409
 
 # POST,OPTIONS: /api/execute-rearrange/
 def execute_rearrange():
-    """Execute a selected rearrangement option on a specific date"""
+    """Rearrange: primary faculty leaves their class to take the target class,
+    secondary faculty takes over the primary's class, on a specific date"""
     if request.method == "OPTIONS":
         return "", 200
 
-    data = request.get_json()
+    params, error = read_swap_request(
+        request.get_json(silent=True), ("primary_faculty_id", "secondary_faculty_id")
+    )
+    if error:
+        return error
 
-    # Extract fields
-    selected_date = data.get("date")
-    day = data.get("day")
-    class_name = data.get("class")
-    sem = data.get("sem")
-    branch = data.get("branch")
-    lec_no = data.get("lec_no")
-    primary_faculty_id = data.get("primary_faculty_id")
-    secondary_faculty_id = data.get("secondary_faculty_id")
+    return rearrange_slot(params)
 
-    if not all(
-        [
-            selected_date,
-            day,
-            class_name,
-            sem,
-            branch,
-            lec_no is not None,
-            primary_faculty_id,
-            secondary_faculty_id,
-        ]
-    ):
-        return jsonify({"success": False, "message": "Missing required fields"}), 400
 
-    try:
-        lec_no = int(lec_no)
-    except (TypeError, ValueError):
-        return jsonify({"success": False, "message": "lec_no must be an integer"}), 400
+def rearrange_slot(params):
+    """Validate and save one rearrangement (used by manual and auto rearrange)"""
+    selected_date, day = params["date"], params["day"]
+    class_name, sem, branch, lec_no = params["class"], params["sem"], params["branch"], params["lec_no"]
+    primary_faculty_id = params["primary_faculty_id"]
+    secondary_faculty_id = params["secondary_faculty_id"]
 
-    # Get primary faculty's current assignment
+    if primary_faculty_id == secondary_faculty_id:
+        return (
+            jsonify({"success": False, "message": "Primary and secondary faculty must be different"}),
+            400,
+        )
+
+    target_class_doc, class_lecture, error = load_target_slot(params)
+    if error:
+        return error
+
+    if primary_faculty_id not in target_class_doc.get("allowed_faculty", []):
+        return (
+            jsonify({"success": False, "message": "Primary faculty not in allowed list for this class"}),
+            403,
+        )
+
+    # Primary faculty's current lecture at this slot
     fac_doc = db.faculty_timetable.find_one({"_id": primary_faculty_id})
     if not fac_doc:
-        return (
-            jsonify({"success": False, "message": "Primary faculty not found"}),
-            404,
-        )
+        return jsonify({"success": False, "message": "Primary faculty not found"}), 404
 
-    timetable = fac_doc.get("timetable", {})
-    if day not in timetable or lec_no >= len(timetable[day]):
-        return (
-            jsonify({"success": False, "message": "Invalid time slot"}),
-            400,
-        )
+    slots = (fac_doc.get("timetable") or {}).get(day) or []
+    if lec_no >= len(slots):
+        return jsonify({"success": False, "message": "Invalid time slot"}), 400
 
-    current_slot = timetable[day][lec_no]
+    current_slot = slots[lec_no]
     if current_slot == "free":
         return (
-            jsonify({"success": False, "message": "Primary faculty is already free"}),
+            jsonify({"success": False, "message": "Primary faculty is free at this slot, use Replace instead"}),
             409,
         )
 
-    # Parse current slot to get occupied class details
-    try:
-        parts = current_slot.split("-")
-        occupied_branch = parts[0]
-        occupied_class = parts[1]
-        occupied_sem = int(parts[2].replace("Sem", ""))
-        time_slot_str = parts[3]  # "Time Slot X"
-        occupied_subject_code = extract_subject_code_from_assignment(current_slot)
-        occupied_room = get_room_number_from_assignment(current_slot)
-    except Exception as e:
+    if has_temp_assignment(primary_faculty_id, day, lec_no, selected_date):
         return (
-            jsonify(
-                {"success": False, "message": "Could not parse current assignment"}
-            ),
-            400,
+            jsonify({"success": False, "message": "Primary faculty already has a change at this slot on this date"}),
+            409,
         )
 
-    # Get subject info for occupied class
-    occupied_subject_info = get_subject_info_from_code(occupied_subject_code) if occupied_subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-    occupied_subject_slug = occupied_subject_info["slug"]
+    occupied = parse_occupied_lecture(current_slot)
+    if not occupied:
+        return jsonify({"success": False, "message": "Could not parse current assignment"}), 400
 
-    # Verify secondary faculty is free
+    occupied_branch, occupied_class, occupied_sem = occupied["branch"], occupied["class"], occupied["sem"]
+
+    if current_slot.startswith(class_prefix(branch, class_name, sem)):
+        return (
+            jsonify({"success": False, "message": "Primary faculty already teaches this class at this slot"}),
+            409,
+        )
+
+    if find_class_slot_change(occupied_branch, occupied_class, occupied_sem, lec_no, selected_date):
+        return (
+            jsonify({
+                "success": False,
+                "message": f"{occupied_branch}-{occupied_class} lecture is already changed on this date",
+            }),
+            409,
+        )
+
+    occupied_class_doc = find_class_doc(occupied_branch, occupied_class, occupied_sem)
+    if not occupied_class_doc or secondary_faculty_id not in occupied_class_doc.get("allowed_faculty", []):
+        return (
+            jsonify({
+                "success": False,
+                "message": f"Secondary faculty not in allowed list for {occupied_branch}-{occupied_class}",
+            }),
+            403,
+        )
+
     if not is_faculty_free(secondary_faculty_id, day, lec_no, selected_date):
         return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "Secondary faculty is no longer available",
-                }
-            ),
+            jsonify({"success": False, "message": "Secondary faculty is no longer available"}),
             409,
         )
 
-    # Get subject code for target class
-    target_subject_code = get_subject_code_for_class(class_name, sem, branch, day, lec_no, primary_faculty_id)
-    
-    # Get subject info for target class
-    target_subject_info = get_subject_info_from_code(target_subject_code) if target_subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-    target_subject_slug = target_subject_info["slug"]
-    
-    # Execute the swap
-    # 1. Assign the occupied class to secondary faculty with full details
-    assign_temp(secondary_faculty_id, day, lec_no, current_slot, selected_date)
+    occupied_subject_code, occupied_subject_info = subject_info_for(current_slot)
+    occupied_subject_slug = occupied_subject_info["slug"]
 
-    # 2. Assign the target class to primary faculty with full details
-    target_assignment = f"{branch}-{class_name}-Sem{sem}-{time_slot_str}-{target_subject_code if target_subject_code else 'UNKNOWN'}-{occupied_room}"
+    # The target class keeps its own lecture (subject + room)
+    target_assignment = class_lecture["lecture"]
+    target_subject_code, target_subject_info = subject_info_for(target_assignment)
+    target_subject_slug = target_subject_info["slug"]
+
+    # 1. Secondary takes over the occupied class
+    assign_temp(secondary_faculty_id, day, lec_no, current_slot, selected_date)
+    # 2. Primary takes the target class
     assign_temp(primary_faculty_id, day, lec_no, target_assignment, selected_date)
 
-    # Get faculty names and chat IDs
     primary_fac_name, primary_chat_id = get_faculty_info(primary_faculty_id)
     secondary_fac_name, secondary_chat_id = get_faculty_info(secondary_faculty_id)
-    
-    # Create separate messages for both affected classes
+
     target_class_message = (
         f"@ {branch}_{class_name}\t"
         f"Change in Lecture\n\n"
         f"Date: {selected_date}\n\n"
         f"Lecture no.: {lec_no+1}\n\n"
-        f"Subject: {target_subject_slug}\n\n"  # Show subject slug instead of full name
+        f"Subject: {target_subject_slug}\n\n"
         f"Faculty: {primary_faculty_id}\n\n"
         f"Location: Same as per timetable"
     )
@@ -588,435 +537,141 @@ def execute_rearrange():
         f"Change in Lecture\n\n"
         f"Date: {selected_date}\n\n"
         f"Lecture no.: {lec_no+1}\n\n"
-        f"Subject: {occupied_subject_slug}\n\n"  # Show subject slug instead of full name
+        f"Subject: {occupied_subject_slug}\n\n"
         f"Faculty: {secondary_faculty_id}\n\n"
         f"Location: Same as per timetable"
     )
 
-    # Get Telegram Chat IDs for TARGET class
-    target_class_doc = db.classwise_faculty.find_one(
-        {"class": class_name, "sem": sem, "branch": branch}
-    )
-    target_telegram_chat_ids = []
-    if target_class_doc:
-        target_telegram_chat_ids = target_class_doc.get("telegram_chat_ids", [])
-        # Handle both old and new formats
-        if isinstance(target_telegram_chat_ids, str):
-            target_telegram_chat_ids = (
-                [target_telegram_chat_ids] if target_telegram_chat_ids.strip() else []
-            )
-        elif target_telegram_chat_ids is None:
-            target_telegram_chat_ids = []
-
-    # Get Telegram Chat IDs for OCCUPIED class
-    occupied_class_doc = db.classwise_faculty.find_one(
-        {"class": occupied_class, "sem": occupied_sem, "branch": occupied_branch}
-    )
-    occupied_telegram_chat_ids = []
-    if occupied_class_doc:
-        occupied_telegram_chat_ids = occupied_class_doc.get("telegram_chat_ids", [])
-        # Handle both old and new formats
-        if isinstance(occupied_telegram_chat_ids, str):
-            occupied_telegram_chat_ids = (
-                [occupied_telegram_chat_ids]
-                if occupied_telegram_chat_ids.strip()
-                else []
-            )
-        elif occupied_telegram_chat_ids is None:
-            occupied_telegram_chat_ids = []
-
-    # Send notifications for TARGET class
     target_notification_result = send_telegram_notifications(
         class_message=target_class_message,
         faculty_message=target_class_message,
-        class_chat_ids=target_telegram_chat_ids,
+        class_chat_ids=get_telegram_chat_ids(target_class_doc),
         faculty_chat_id=primary_chat_id,
         faculty_name=primary_fac_name,
     )
 
-    # Send notifications for OCCUPIED class
     occupied_notification_result = send_telegram_notifications(
         class_message=occupied_class_message,
         faculty_message=occupied_class_message,
-        class_chat_ids=occupied_telegram_chat_ids,
+        class_chat_ids=get_telegram_chat_ids(occupied_class_doc),
         faculty_chat_id=secondary_chat_id,
         faculty_name=secondary_fac_name,
     )
 
     return (
-        jsonify(
-            {
-                "success": True,
-                "assigned_faculty": primary_faculty_id,
-                "faculty_name": primary_fac_name,
-                "secondary_faculty_id": secondary_faculty_id,
-                "secondary_faculty_name": secondary_fac_name,
-                "target_subject_code": target_subject_code,
-                "target_subject_name": target_subject_info["name"],
-                "target_subject_slug": target_subject_slug,
-                "occupied_subject_code": occupied_subject_code,
-                "occupied_subject_name": occupied_subject_info["name"],
-                "occupied_subject_slug": occupied_subject_slug,
-                "target_assignment": target_assignment,
-                "occupied_assignment": current_slot,
-                "type": "rearranged",
-                "affected_classes": [
-                    {
-                        "branch": branch,
-                        "class": class_name,
-                        "sem": sem,
-                        "subject_code": target_subject_code,
-                        "subject_name": target_subject_info["name"],
-                        "subject_slug": target_subject_slug,
-                        "assignment": target_assignment,
-                        "message": target_class_message,
-                        "new_faculty": primary_fac_name,
-                        "previous_faculty": secondary_fac_name,
-                        "notification_result": target_notification_result,
-                    },
-                    {
-                        "branch": occupied_branch,
-                        "class": occupied_class,
-                        "sem": occupied_sem,
-                        "subject_code": occupied_subject_code,
-                        "subject_name": occupied_subject_info["name"],
-                        "subject_slug": occupied_subject_slug,
-                        "assignment": current_slot,
-                        "message": occupied_class_message,
-                        "new_faculty": secondary_fac_name,
-                        "previous_faculty": primary_fac_name,
-                        "notification_result": occupied_notification_result,
-                    },
-                ],
-                "message": "Rearrangement successful for both classes",
-                "detailed_message": target_class_message,  # Keep for backward compatibility
-                "notification_results": {
-                    "target_class": target_notification_result,
-                    "occupied_class": occupied_notification_result,
+        jsonify({
+            "success": True,
+            "assigned_faculty": primary_faculty_id,
+            "faculty_name": primary_fac_name,
+            "secondary_faculty_id": secondary_faculty_id,
+            "secondary_faculty_name": secondary_fac_name,
+            "target_subject_code": target_subject_code,
+            "target_subject_name": target_subject_info["name"],
+            "target_subject_slug": target_subject_slug,
+            "occupied_subject_code": occupied_subject_code,
+            "occupied_subject_name": occupied_subject_info["name"],
+            "occupied_subject_slug": occupied_subject_slug,
+            "target_assignment": target_assignment,
+            "occupied_assignment": current_slot,
+            "type": "rearranged",
+            "affected_classes": [
+                {
+                    "branch": branch,
+                    "class": class_name,
+                    "sem": sem,
+                    "subject_code": target_subject_code,
+                    "subject_name": target_subject_info["name"],
+                    "subject_slug": target_subject_slug,
+                    "assignment": target_assignment,
+                    "message": target_class_message,
+                    "new_faculty": primary_fac_name,
+                    "previous_faculty": class_lecture["faculty_id"],
+                    "notification_result": target_notification_result,
                 },
-            }
-        ),
+                {
+                    "branch": occupied_branch,
+                    "class": occupied_class,
+                    "sem": occupied_sem,
+                    "subject_code": occupied_subject_code,
+                    "subject_name": occupied_subject_info["name"],
+                    "subject_slug": occupied_subject_slug,
+                    "assignment": current_slot,
+                    "message": occupied_class_message,
+                    "new_faculty": secondary_fac_name,
+                    "previous_faculty": primary_fac_name,
+                    "notification_result": occupied_notification_result,
+                },
+            ],
+            "message": "Rearrangement successful for both classes",
+            "detailed_message": target_class_message,
+            "notification_results": {
+                "target_class": target_notification_result,
+                "occupied_class": occupied_notification_result,
+            },
+        }),
         200,
     )
+
+
+# [Auto Replace]
+# POST,OPTIONS: /api/replace-lecture/
+def replace_lecture():
+    """Auto replace: assign the first free allowed faculty"""
+    if request.method == "OPTIONS":
+        return "", 200
+
+    params, error = read_swap_request(request.get_json(silent=True))
+    if error:
+        return error
+
+    class_doc, _, error = load_target_slot(params)
+    if error:
+        return error
+
+    free_faculty = list_free_faculty(class_doc, params["day"], params["lec_no"], params["date"])
+    if not free_faculty:
+        return jsonify({"success": False, "message": "No faculty free"}), 409
+
+    params["faculty_id"] = free_faculty[0]
+    return assign_faculty_to_slot(params)
+
 
 # [Auto rearrange]
 # POST,OPTIONS: /api/rearrange-lecture/
 def rearrange_lecture():
-    """Original auto-rearrange endpoint (kept for backward compatibility)"""
+    """Auto rearrange: direct replace if anyone is free, else the first rearrange option"""
     if request.method == "OPTIONS":
         return "", 200
 
-    data = request.get_json()
+    params, error = read_swap_request(request.get_json(silent=True))
+    if error:
+        return error
 
-    # Extract fields
-    selected_date = data.get("date")
-    day = data.get("day")
-    class_name = data.get("class")
-    sem = data.get("sem")
-    branch = data.get("branch")
-    lec_no = data.get("lec_no")
+    class_doc, class_lecture, error = load_target_slot(params)
+    if error:
+        return error
 
-    if not all([selected_date, day, class_name, sem, branch, lec_no is not None]):
-        return jsonify({"success": False, "message": "Missing required fields"}), 400
+    # 1. FIRST TRY - normal replace
+    free_faculty = list_free_faculty(class_doc, params["day"], params["lec_no"], params["date"])
+    if free_faculty:
+        params["faculty_id"] = free_faculty[0]
+        body, status = assign_faculty_to_slot(params)
+        result = body.get_json()
+        if result.get("success"):
+            result["type"] = "direct"
+        return jsonify(result), status
 
-    try:
-        lec_no = int(lec_no)
-    except (TypeError, ValueError):
-        return jsonify({"success": False, "message": "lec_no must be an integer"}), 400
-
-    # 1. FIRST TRY — Normal replace
-    first_try = replace_lecture_helper(
-        selected_date, day, class_name, sem, branch, lec_no
-    )
-
-    if first_try["success"]:
-        # Assign the lecture
-        fac_id = first_try["assigned_faculty"]
-        # Get subject code for this class
-        subject_code = get_subject_code_for_class(class_name, sem, branch, day, lec_no, fac_id)
-        
-        # Get subject info (name and slug) from subjects collection
-        subject_info = get_subject_info_from_code(subject_code) if subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-        subject_slug = subject_info["slug"]
-        
-        room = get_room_number_from_assignment(f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{subject_code if subject_code else 'UNKNOWN'}-101")
-        
-        assignment = f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{subject_code if subject_code else 'UNKNOWN'}-{room}"
-        assign_temp(
-            fac_id,
-            day,
-            lec_no,
-            assignment,
-            selected_date,
-        )
-
-        fac_name, fac_chat_id = get_faculty_info(fac_id)
-        
-        message = (
-            f"@ {branch}_{class_name}\t"
-            f"Change in Lecture\n\n"
-            f"Date: {selected_date}\n\n"
-            f"Lecture no.: {lec_no+1}\n\n"
-            f"Subject: {subject_slug}\n\n"  # Show subject slug instead of full name
-            f"Faculty: {fac_id}\n\n"
-            f"Location: Same as per timetable"
-        )
-
-        # Get Telegram Chat IDs for target class
-        target_class_doc = db.classwise_faculty.find_one(
-            {"class": class_name, "sem": sem, "branch": branch}
-        )
-
-        target_telegram_chat_ids = []
-        if target_class_doc:
-            target_telegram_chat_ids = target_class_doc.get("telegram_chat_ids", [])
-            # Handle both old and new formats
-            if isinstance(target_telegram_chat_ids, str):
-                target_telegram_chat_ids = (
-                    [target_telegram_chat_ids]
-                    if target_telegram_chat_ids.strip()
-                    else []
-                )
-            elif target_telegram_chat_ids is None:
-                target_telegram_chat_ids = []
-
-        # Send notifications for target class only
-        notification_result = send_telegram_notifications(
-            class_message=message,
-            faculty_message=message,
-            class_chat_ids=target_telegram_chat_ids,
-            faculty_chat_id=fac_chat_id,
-            faculty_name=fac_name,
-        )
-
+    # 2. SECOND TRY - first rearrange option
+    options = build_rearrange_options(params, class_doc, class_lecture)
+    if not options:
         return (
-            jsonify(
-                {
-                    "success": True,
-                    "assigned_faculty": fac_id,
-                    "faculty_name": fac_name,
-                    "subject_code": subject_code,
-                    "subject_name": subject_info["name"],
-                    "subject_slug": subject_slug,
-                    "room": room,
-                    "assignment": assignment,
-                    "type": "direct",
-                    "message": message,
-                    "notification_result": notification_result,
-                }
-            ),
-            200,
+            jsonify({"success": False, "message": "No free faculty and no possible rearrangement found"}),
+            409,
         )
 
-    # 2. SECOND TRY — Auto rearrangement (first available option)
-    class_doc = db.classwise_faculty.find_one(
-        {"class": class_name, "sem": sem, "branch": branch}
-    )
-
-    if not class_doc:
-        return (
-            jsonify({"success": False, "message": "Class configuration not found"}),
-            404,
-        )
-
-    allowed_faculty = class_doc.get("allowed_faculty", [])
-
-    for fac_id in allowed_faculty:
-        fac_doc = db.faculty_timetable.find_one({"_id": fac_id})
-        if not fac_doc:
-            continue
-
-        timetable = fac_doc.get("timetable", {})
-        if day not in timetable or lec_no >= len(timetable[day]):
-            continue
-
-        current_slot = timetable[day][lec_no]
-        if current_slot == "free":
-            continue
-
-        try:
-            parts = current_slot.split("-")
-            occupied_branch = parts[0]
-            occupied_class = parts[1]
-            occupied_sem = int(parts[2].replace("Sem", ""))
-            occupied_subject_code = extract_subject_code_from_assignment(current_slot)
-            occupied_room = get_room_number_from_assignment(current_slot)
-        except Exception:
-            continue
-
-        reassign_attempt = replace_lecture_helper(
-            selected_date, day, occupied_class, occupied_sem, occupied_branch, lec_no
-        )
-
-        if not reassign_attempt["success"]:
-            continue
-
-        new_fac = reassign_attempt["assigned_faculty"]
-
-        # Get subject code for target class
-        target_subject_code = get_subject_code_for_class(class_name, sem, branch, day, lec_no, fac_id)
-        
-        # Get subject info for target class
-        target_subject_info = get_subject_info_from_code(target_subject_code) if target_subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-        target_subject_slug = target_subject_info["slug"]
-        
-        # Get subject info for occupied class
-        occupied_subject_info = get_subject_info_from_code(occupied_subject_code) if occupied_subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-        occupied_subject_slug = occupied_subject_info["slug"]
-
-        # Execute the swap
-        assign_temp(new_fac, day, lec_no, current_slot, selected_date)
-        target_assignment = f"{branch}-{class_name}-Sem{sem}-Time Slot {lec_no+1}-{target_subject_code if target_subject_code else 'UNKNOWN'}-{occupied_room}"
-        assign_temp(
-            fac_id,
-            day,
-            lec_no,
-            target_assignment,
-            selected_date,
-        )
-
-        # Get faculty names and chat IDs
-        primary_fac_name, primary_chat_id = get_faculty_info(fac_id)
-        secondary_fac_name, secondary_chat_id = get_faculty_info(new_fac)
-
-        # Create separate messages for both affected classes
-        target_class_message = (
-            f"@ {branch}_{class_name}\t"
-            f"Change in Lecture\n\n"
-            f"Date: {selected_date}\n\n"
-            f"Lecture no.: {lec_no+1}\n\n"
-            f"Subject: {target_subject_slug}\n\n"  # Show subject slug instead of full name
-            f"Faculty: {fac_id}\n\n"
-            f"Location: Same as per timetable"
-        )
-
-        occupied_class_message = (
-            f"@ {occupied_branch}_{occupied_class}\t"
-            f"Change in Lecture\n\n"
-            f"Date: {selected_date}\n\n"
-            f"Lecture no.: {lec_no+1}\n\n"
-            f"Subject: {occupied_subject_slug}\n\n"  # Show subject slug instead of full name
-            f"Faculty: {new_fac}\n\n"
-            f"Location: Same as per timetable"
-        )
-
-        # Get Telegram Chat IDs for TARGET class
-        target_class_doc = db.classwise_faculty.find_one(
-            {"class": class_name, "sem": sem, "branch": branch}
-        )
-        target_telegram_chat_ids = []
-        if target_class_doc:
-            target_telegram_chat_ids = target_class_doc.get("telegram_chat_ids", [])
-            # Handle both old and new formats
-            if isinstance(target_telegram_chat_ids, str):
-                target_telegram_chat_ids = (
-                    [target_telegram_chat_ids]
-                    if target_telegram_chat_ids.strip()
-                    else []
-                )
-            elif target_telegram_chat_ids is None:
-                target_telegram_chat_ids = []
-
-        # Get Telegram Chat IDs for OCCUPIED class
-        occupied_class_doc = db.classwise_faculty.find_one(
-            {"class": occupied_class, "sem": occupied_sem, "branch": occupied_branch}
-        )
-        occupied_telegram_chat_ids = []
-        if occupied_class_doc:
-            occupied_telegram_chat_ids = occupied_class_doc.get("telegram_chat_ids", [])
-            # Handle both old and new formats
-            if isinstance(occupied_telegram_chat_ids, str):
-                occupied_telegram_chat_ids = (
-                    [occupied_telegram_chat_ids]
-                    if occupied_telegram_chat_ids.strip()
-                    else []
-                )
-            elif occupied_telegram_chat_ids is None:
-                occupied_telegram_chat_ids = []
-
-        # Send notifications for TARGET class
-        target_notification_result = send_telegram_notifications(
-            class_message=target_class_message,
-            faculty_message=target_class_message,
-            class_chat_ids=target_telegram_chat_ids,
-            faculty_chat_id=primary_chat_id,
-            faculty_name=primary_fac_name,
-        )
-
-        # Send notifications for OCCUPIED class
-        occupied_notification_result = send_telegram_notifications(
-            class_message=occupied_class_message,
-            faculty_message=occupied_class_message,
-            class_chat_ids=occupied_telegram_chat_ids,
-            faculty_chat_id=secondary_chat_id,
-            faculty_name=secondary_fac_name,
-        )
-
-        return (
-            jsonify(
-                {
-                    "success": True,
-                    "assigned_faculty": fac_id,
-                    "faculty_name": primary_fac_name,
-                    "secondary_faculty_id": new_fac,
-                    "secondary_faculty_name": secondary_fac_name,
-                    "target_subject_code": target_subject_code,
-                    "target_subject_name": target_subject_info["name"],
-                    "target_subject_slug": target_subject_slug,
-                    "occupied_subject_code": occupied_subject_code,
-                    "occupied_subject_name": occupied_subject_info["name"],
-                    "occupied_subject_slug": occupied_subject_slug,
-                    "target_assignment": target_assignment,
-                    "occupied_assignment": current_slot,
-                    "type": "rearranged",
-                    "affected_classes": [
-                        {
-                            "branch": branch,
-                            "class": class_name,
-                            "sem": sem,
-                            "subject_code": target_subject_code,
-                            "subject_name": target_subject_info["name"],
-                            "subject_slug": target_subject_slug,
-                            "assignment": target_assignment,
-                            "message": target_class_message,
-                            "new_faculty": primary_fac_name,
-                            "previous_faculty": secondary_fac_name,
-                            "notification_result": target_notification_result,
-                        },
-                        {
-                            "branch": occupied_branch,
-                            "class": occupied_class,
-                            "sem": occupied_sem,
-                            "subject_code": occupied_subject_code,
-                            "subject_name": occupied_subject_info["name"],
-                            "subject_slug": occupied_subject_slug,
-                            "assignment": current_slot,
-                            "message": occupied_class_message,
-                            "new_faculty": secondary_fac_name,
-                            "previous_faculty": primary_fac_name,
-                            "notification_result": occupied_notification_result,
-                        },
-                    ],
-                    "message": "Rearrangement successful for both classes",
-                    "detailed_message": target_class_message,  # Keep for backward compatibility
-                    "notification_results": {
-                        "target_class": target_notification_result,
-                        "occupied_class": occupied_notification_result,
-                    },
-                }
-            ),
-            200,
-        )
-
-    return (
-        jsonify(
-            {
-                "success": False,
-                "message": "Rearrangement failed: no possible swap found",
-            }
-        ),
-        409,
-    )
+    params["primary_faculty_id"] = options[0]["primary_faculty"]["id"]
+    params["secondary_faculty_id"] = options[0]["secondary_faculty"]["id"]
+    return rearrange_slot(params)
 
 
 # ----- / READ Functions /------
@@ -1024,208 +679,163 @@ def rearrange_lecture():
 
 # POST: /api/get-available-faculty/
 def get_available_faculty():
-    """Fetch all available free faculty for a given lecture slot"""
+    """Replace options: every allowed faculty who is free at the slot on the date"""
     if request.method == "OPTIONS":
         return "", 200
 
-    data = request.get_json()
+    params, error = read_swap_request(request.get_json(silent=True))
+    if error:
+        return error
 
-    day = data.get("day")
-    class_name = data.get("class")
-    sem = data.get("sem")
-    branch = data.get("branch")
-    lec_no = data.get("lec_no")
-    target_date = data.get("date")  # Get date from frontend
+    class_doc, class_lecture, error = load_target_slot(params)
+    if error:
+        return error
 
-    if not all([day, class_name, sem, branch, lec_no is not None, target_date]):
-        return (
-            jsonify({"success": False, "message": "Missing fields (including date)"}),
-            400,
-        )
+    subject_code, subject_info = subject_info_for(class_lecture["lecture"])
 
-    lec_no = int(lec_no)
-
-    # Find class document with allowed faculty
-    class_doc = db.classwise_faculty.find_one(
-        {"class": class_name, "sem": sem, "branch": branch}
-    )
-
-    if not class_doc:
-        return jsonify({"success": False, "message": "Class not found"}), 404
-
-    # Get all free faculty from allowed list
     available_faculty = []
-    for fac_id in class_doc.get("allowed_faculty", []):
-        if is_faculty_free(fac_id, day, lec_no, target_date):
-            # Get faculty details (name, department, etc.)
-            faculty_doc = db.faculty_timetable.find_one({"_id": fac_id})
-
-            faculty_info = {
-                "faculty_id": fac_id,
-                "name": faculty_doc.get("name", fac_id) if faculty_doc else fac_id,
-                "department": (
-                    faculty_doc.get("department", "N/A") if faculty_doc else "N/A"
-                ),
-            }
-            available_faculty.append(faculty_info)
+    for fac_id in list_free_faculty(class_doc, params["day"], params["lec_no"], params["date"]):
+        faculty_doc = db.faculty_timetable.find_one({"_id": fac_id}) or {}
+        available_faculty.append({
+            "faculty_id": fac_id,
+            "name": faculty_doc.get("name", fac_id),
+            "department": faculty_doc.get("department", "N/A"),
+        })
 
     if not available_faculty:
         return (
-            jsonify(
-                {"success": False, "message": "No faculty available for this time slot"}
-            ),
+            jsonify({"success": False, "message": "No faculty available for this time slot"}),
             409,
         )
 
     return (
-        jsonify(
-            {
-                "success": True,
-                "available_faculty": available_faculty,
-                "count": len(available_faculty),
-            }
-        ),
+        jsonify({
+            "success": True,
+            "available_faculty": available_faculty,
+            "count": len(available_faculty),
+            "original_faculty": class_lecture["faculty_id"],
+            "subject_code": subject_code,
+            "subject_name": subject_info["name"],
+            "subject_slug": subject_info["slug"],
+            "room": get_room_number_from_assignment(class_lecture["lecture"]),
+        }),
         200,
     )
-    
-    
+
+
 # POST: /api/get-rearrange-options/
 def get_rearrange_options():
-    """Get all possible rearrangement options for a lecture on a specific date"""
+    """Rearrange options: every (primary, secondary) pair where an allowed faculty
+    busy in another class moves here and a free faculty takes over that class"""
     if request.method == "OPTIONS":
         return "", 200
 
-    data = request.get_json()
+    params, error = read_swap_request(request.get_json(silent=True))
+    if error:
+        return error
 
-    # Extract fields
-    selected_date = data.get("date")
-    day = data.get("day")
-    class_name = data.get("class")
-    sem = data.get("sem")
-    branch = data.get("branch")
-    lec_no = data.get("lec_no")
+    class_doc, class_lecture, error = load_target_slot(params)
+    if error:
+        return error
 
-    if not all([selected_date, day, class_name, sem, branch, lec_no is not None]):
-        return jsonify({"success": False, "message": "Missing required fields"}), 400
+    rearrange_options = build_rearrange_options(params, class_doc, class_lecture)
 
-    try:
-        lec_no = int(lec_no)
-    except (TypeError, ValueError):
-        return jsonify({"success": False, "message": "lec_no must be an integer"}), 400
-
-    # Get allowed faculty for the target class
-    class_doc = db.classwise_faculty.find_one(
-        {"class": class_name, "sem": sem, "branch": branch}
-    )
-
-    if not class_doc:
+    if not rearrange_options:
         return (
-            jsonify({"success": False, "message": "Class configuration not found"}),
-            404,
+            jsonify({"success": False, "message": "No possible rearrangement options found"}),
+            409,
         )
 
-    allowed_faculty = class_doc.get("allowed_faculty", [])
-    rearrange_options = []
+    return (
+        jsonify({
+            "success": True,
+            "count": len(rearrange_options),
+            "options": rearrange_options,
+            "original_faculty": class_lecture["faculty_id"],
+            "message": f"Found {len(rearrange_options)} possible rearrangement option(s)",
+        }),
+        200,
+    )
 
-    # Try to find all possible rearrangements
-    for fac_id in allowed_faculty:
+
+def build_rearrange_options(params, class_doc, class_lecture):
+    """Every valid (primary, secondary) pair for the target slot"""
+    selected_date, day, lec_no = params["date"], params["day"], params["lec_no"]
+    class_name, sem, branch = params["class"], params["sem"], params["branch"]
+
+    target_prefix = class_prefix(branch, class_name, sem)
+    target_subject_code, target_subject_info = subject_info_for(class_lecture["lecture"])
+    target_subject_slug = target_subject_info["slug"]
+
+    rearrange_options = []
+    for fac_id in class_doc.get("allowed_faculty", []):
         fac_doc = db.faculty_timetable.find_one({"_id": fac_id})
         if not fac_doc:
             continue
 
-        timetable = fac_doc.get("timetable", {})
-        if day not in timetable or lec_no >= len(timetable[day]):
+        slots = (fac_doc.get("timetable") or {}).get(day) or []
+        if lec_no >= len(slots):
             continue
 
-        current_slot = timetable[day][lec_no]
-        if current_slot == "free":
+        current_slot = slots[lec_no]
+        if current_slot == "free" or current_slot.startswith(target_prefix):
+            continue
+        if has_temp_assignment(fac_id, day, lec_no, selected_date):
             continue
 
-        # Parse the current slot to extract class info
-        # Format: "branch-class-SemX-Time Slot Y"
-        try:
-            parts = current_slot.split("-")
-            occupied_branch = parts[0]
-            occupied_class = parts[1]
-            occupied_sem = int(parts[2].replace("Sem", ""))
-        except Exception:
+        occupied = parse_occupied_lecture(current_slot)
+        if not occupied:
             continue
 
-        # Try to find another faculty for the occupied class
-        reassign_attempt = replace_lecture_helper(
-            selected_date, day, occupied_class, occupied_sem, occupied_branch, lec_no
-        )
-
-        if not reassign_attempt["success"]:
+        occupied_branch, occupied_class, occupied_sem = occupied["branch"], occupied["class"], occupied["sem"]
+        if find_class_slot_change(occupied_branch, occupied_class, occupied_sem, lec_no, selected_date):
             continue
 
-        new_fac = reassign_attempt["assigned_faculty"]
+        occupied_class_doc = find_class_doc(occupied_branch, occupied_class, occupied_sem)
+        if not occupied_class_doc:
+            continue
 
-        # Get faculty names
-        primary_fac_name, primary_chat_id = get_faculty_info(fac_id)
-        secondary_fac_name, secondary_chat_id = get_faculty_info(new_fac)
+        secondaries = list_free_faculty(occupied_class_doc, day, lec_no, selected_date, exclude=fac_id)
+        if not secondaries:
+            continue
 
-        # Extract subject codes and slugs
-        occupied_subject_code = extract_subject_code_from_assignment(current_slot)
-        occupied_subject_info = get_subject_info_from_code(occupied_subject_code) if occupied_subject_code else {"name": "Subject Not Found", "slug": "N/A"}
+        primary_fac_name, _ = get_faculty_info(fac_id)
+        occupied_subject_code, occupied_subject_info = subject_info_for(current_slot)
         occupied_subject_slug = occupied_subject_info["slug"]
-        
-        target_subject_code = get_subject_code_for_class(class_name, sem, branch, day, lec_no, fac_id)
-        target_subject_info = get_subject_info_from_code(target_subject_code) if target_subject_code else {"name": "Subject Not Found", "slug": "N/A"}
-        target_subject_slug = target_subject_info["slug"]
+        occupied_label = f"{occupied_branch}-{occupied_class}-Sem{occupied_sem}"
 
-        # Create option object
-        option = {
-            "option_id": f"{fac_id}_{new_fac}",
-            "primary_faculty": {
-                "id": fac_id,
-                "name": primary_fac_name,
-                "current_class": f"{occupied_branch}-{occupied_class}-Sem{occupied_sem}",
-                "current_subject_code": occupied_subject_code,
-                "current_subject_name": occupied_subject_info["name"],
-                "current_subject_slug": occupied_subject_slug,
-                "new_class": f"{branch}-{class_name}-Sem{sem}",
-                "new_subject_code": target_subject_code,
-                "new_subject_name": target_subject_info["name"],
-                "new_subject_slug": target_subject_slug,
-            },
-            "secondary_faculty": {
-                "id": new_fac,
-                "name": secondary_fac_name,
-                "takes_over": f"{occupied_branch}-{occupied_class}-Sem{occupied_sem}",
-                "takes_over_subject_code": occupied_subject_code,
-                "takes_over_subject_name": occupied_subject_info["name"],
-                "takes_over_subject_slug": occupied_subject_slug,
-            },
-            "description": f"{primary_fac_name} moves from {occupied_branch}-{occupied_class} ({occupied_subject_slug}) to {branch}-{class_name} ({target_subject_slug}), while {secondary_fac_name} takes over {occupied_branch}-{occupied_class} ({occupied_subject_slug})",
-        }
+        for new_fac in secondaries:
+            secondary_fac_name, _ = get_faculty_info(new_fac)
+            rearrange_options.append({
+                "option_id": f"{fac_id}_{new_fac}",
+                "primary_faculty": {
+                    "id": fac_id,
+                    "name": primary_fac_name,
+                    "current_class": occupied_label,
+                    "current_subject_code": occupied_subject_code,
+                    "current_subject_name": occupied_subject_info["name"],
+                    "current_subject_slug": occupied_subject_slug,
+                    "new_class": f"{branch}-{class_name}-Sem{sem}",
+                    "new_subject_code": target_subject_code,
+                    "new_subject_name": target_subject_info["name"],
+                    "new_subject_slug": target_subject_slug,
+                },
+                "secondary_faculty": {
+                    "id": new_fac,
+                    "name": secondary_fac_name,
+                    "takes_over": occupied_label,
+                    "takes_over_subject_code": occupied_subject_code,
+                    "takes_over_subject_name": occupied_subject_info["name"],
+                    "takes_over_subject_slug": occupied_subject_slug,
+                },
+                "description": f"{primary_fac_name} moves from {occupied_branch}-{occupied_class} ({occupied_subject_slug}) "
+                               f"to {branch}-{class_name} ({target_subject_slug}), while {secondary_fac_name} "
+                               f"takes over {occupied_branch}-{occupied_class} ({occupied_subject_slug})",
+            })
 
-        rearrange_options.append(option)
+    return rearrange_options
 
-    if not rearrange_options:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "message": "No possible rearrangement options found",
-                }
-            ),
-            409,
-        )
 
-    return (
-        jsonify(
-            {
-                "success": True,
-                "count": len(rearrange_options),
-                "options": rearrange_options,
-                "message": f"Found {len(rearrange_options)} possible rearrangement option(s)",
-            }
-        ),
-        200,
-    )
-
-    
 # GET: /api/fetch-all-changes/    
 def fetch_all_changes():
     try:
@@ -1233,7 +843,7 @@ def fetch_all_changes():
 
         
         # Initialize empty schedule
-        schedule = {day: {slot: [] for slot in TIME_SLOT_KEYS} for day in DAYS}
+        schedule = {day: {slot: [] for slot in get_time_slot_keys()} for day in DAYS}
 
         
         # Fetch all temp changes
@@ -1249,10 +859,10 @@ def fetch_all_changes():
             # Map day_key → Day name
             day_name = next((d for d, k in DAYS_MAP.items() if k == day_key), None)
 
-            if not day_name or lec_no is None or lec_no >= TOTAL_SLOTS:
+            if not day_name or lec_no is None or lec_no >= get_slots_per_day():
                 continue
 
-            slot_key = TIME_SLOT_KEYS[lec_no]
+            slot_key = get_time_slot_keys()[lec_no]
 
             # Extract subject code from assignment
             subject_code = extract_subject_code_from_assignment(assigned_to)

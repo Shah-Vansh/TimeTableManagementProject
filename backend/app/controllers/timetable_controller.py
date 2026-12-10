@@ -2,6 +2,12 @@ import json
 from flask import request, jsonify
 from collections import defaultdict
 from app.database.mongo import db
+from app.utils.timetable_settings import (
+    get_slots_per_day,
+    get_time_slot_keys,
+    time_slot_index,
+    normalize_slots,
+)
 from datetime import datetime
 
 # ===============================
@@ -20,33 +26,17 @@ DAYS_MAP = {
 
 ALLOWED_BRANCHES = ["CSE", "CSE(AIML)", "DS"]
 
-TIME_SLOT_INDEX = {
-    "Time Slot 1": 0,
-    "Time Slot 2": 1,
-    "Time Slot 3": 2,
-    "Time Slot 4": 3,
-    "Time Slot 5": 4
-}
-
-TOTAL_SLOTS = 5
-
-TIME_SLOT_KEYS = [
-    "Time Slot 1",
-    "Time Slot 2",
-    "Time Slot 3",
-    "Time Slot 4",
-    "Time Slot 5"
-]
-
-
 # ===============================
 # =          HELPERS            =
 # ===============================
-def normalize_day_slots(day_list, total_slots=TOTAL_SLOTS):
+def normalize_day_slots(day_list, total_slots=None):
     """
     Ensures a day timetable always has fixed length.
     Pads with 'free' or trims safely.
     """
+    if total_slots is None:
+        total_slots = get_slots_per_day()
+
     if not isinstance(day_list, list):
         return ["free"] * total_slots
 
@@ -57,10 +47,8 @@ def normalize_day_slots(day_list, total_slots=TOTAL_SLOTS):
 
 
 def normalize_faculty_slots(day_list):
-    """Ensure each day's timetable has exactly TOTAL_SLOTS slots."""
-    if not isinstance(day_list, list):
-        return ["free"] * TOTAL_SLOTS
-    return (day_list + ["free"] * TOTAL_SLOTS)[:TOTAL_SLOTS]
+    """Ensure each day's timetable has exactly the configured number of slots."""
+    return normalize_slots(day_list)
 
 
 # ===============================
@@ -120,12 +108,12 @@ def save_timetable():
         
         # 2. BUILD NEW FACULTY TABLES
         faculty_tables = defaultdict(lambda: {
-            "mon": ["free"] * TOTAL_SLOTS,
-            "tue": ["free"] * TOTAL_SLOTS,
-            "wed": ["free"] * TOTAL_SLOTS,
-            "thu": ["free"] * TOTAL_SLOTS,
-            "fri": ["free"] * TOTAL_SLOTS,
-            "sat": ["free"] * TOTAL_SLOTS,
+            "mon": ["free"] * get_slots_per_day(),
+            "tue": ["free"] * get_slots_per_day(),
+            "wed": ["free"] * get_slots_per_day(),
+            "thu": ["free"] * get_slots_per_day(),
+            "fri": ["free"] * get_slots_per_day(),
+            "sat": ["free"] * get_slots_per_day(),
         })
 
         for day_name, slots in schedule.items():
@@ -137,7 +125,7 @@ def save_timetable():
                 if faculty == "free":
                     continue
 
-                slot_index = TIME_SLOT_INDEX.get(time_slot)
+                slot_index = time_slot_index(time_slot)
                 if slot_index is None:
                     continue
 
@@ -167,7 +155,7 @@ def save_timetable():
                 class_pattern = f"{branch}-{class_name}-Sem{sem}-"
                 
                 for day in normalized_tt:
-                    for i in range(TOTAL_SLOTS):
+                    for i in range(get_slots_per_day()):
                         if normalized_tt[day][i].startswith(class_pattern):
                             normalized_tt[day][i] = "free"
 
@@ -197,7 +185,7 @@ def save_timetable():
                 class_pattern = f"{branch}-{class_name}-Sem{sem}-"
                 
                 for day in normalized_tt:
-                    for i in range(TOTAL_SLOTS):
+                    for i in range(get_slots_per_day()):
                         if normalized_tt[day][i].startswith(class_pattern):
                             normalized_tt[day][i] = "free"
 
@@ -205,7 +193,7 @@ def save_timetable():
             new_tt = faculty_tables[faculty_id]
             
             for day in new_tt:
-                for i in range(TOTAL_SLOTS):
+                for i in range(get_slots_per_day()):
                     new_val = new_tt[day][i]
                     old_val = normalized_tt[day][i]
 
@@ -221,7 +209,7 @@ def save_timetable():
 
             # NO CONFLICT → MERGE NEW SCHEDULE
             for day in new_tt:
-                for i in range(TOTAL_SLOTS):
+                for i in range(get_slots_per_day()):
                     if new_tt[day][i] != "free":
                         normalized_tt[day][i] = new_tt[day][i]
 
@@ -366,12 +354,12 @@ def fullsave_timetable():
 
         # 2. BUILD NEW FACULTY TABLES WITH SUBJECT AND ROOM
         faculty_tables = defaultdict(lambda: {
-            "mon": ["free"] * TOTAL_SLOTS,
-            "tue": ["free"] * TOTAL_SLOTS,
-            "wed": ["free"] * TOTAL_SLOTS,
-            "thu": ["free"] * TOTAL_SLOTS,
-            "fri": ["free"] * TOTAL_SLOTS,
-            "sat": ["free"] * TOTAL_SLOTS,
+            "mon": ["free"] * get_slots_per_day(),
+            "tue": ["free"] * get_slots_per_day(),
+            "wed": ["free"] * get_slots_per_day(),
+            "thu": ["free"] * get_slots_per_day(),
+            "fri": ["free"] * get_slots_per_day(),
+            "sat": ["free"] * get_slots_per_day(),
         })
 
         for day_name, slots in schedule_details.items():
@@ -384,7 +372,7 @@ def fullsave_timetable():
                 if faculty == "free":
                     continue
 
-                slot_index = TIME_SLOT_INDEX.get(time_slot)
+                slot_index = time_slot_index(time_slot)
                 if slot_index is None:
                     continue
 
@@ -421,7 +409,7 @@ def fullsave_timetable():
                 class_pattern = f"{branch}-{class_name}-Sem{sem}-"
                 
                 for day in normalized_tt:
-                    for i in range(TOTAL_SLOTS):
+                    for i in range(get_slots_per_day()):
                         if normalized_tt[day][i].startswith(class_pattern):
                             normalized_tt[day][i] = "free"
 
@@ -453,7 +441,7 @@ def fullsave_timetable():
                 class_pattern = f"{branch}-{class_name}-Sem{sem}-"
                 
                 for day in normalized_tt:
-                    for i in range(TOTAL_SLOTS):
+                    for i in range(get_slots_per_day()):
                         if normalized_tt[day][i].startswith(class_pattern):
                             normalized_tt[day][i] = "free"
 
@@ -461,7 +449,7 @@ def fullsave_timetable():
             new_tt = faculty_tables[faculty_id]
             
             for day in new_tt:
-                for i in range(TOTAL_SLOTS):
+                for i in range(get_slots_per_day()):
                     new_val = new_tt[day][i]
                     old_val = normalized_tt[day][i]
 
@@ -477,7 +465,7 @@ def fullsave_timetable():
 
             # Merge new schedule
             for day in new_tt:
-                for i in range(TOTAL_SLOTS):
+                for i in range(get_slots_per_day()):
                     if new_tt[day][i] != "free":
                         normalized_tt[day][i] = new_tt[day][i]
 
@@ -596,7 +584,7 @@ def fetch_timetable():
         faculty_tt_col = db.faculty_timetable
 
         # Initialize empty schedule
-        schedule = {day: {slot: "free" for slot in TIME_SLOT_KEYS} for day in DAYS}
+        schedule = {day: {slot: "free" for slot in get_time_slot_keys()} for day in DAYS}
 
         for faculty in allowed_faculty:
             doc = faculty_tt_col.find_one({"_id": faculty})
@@ -609,7 +597,7 @@ def fetch_timetable():
                 for i, val in enumerate(slots):
                     # Check if this faculty is assigned to this class in this slot
                     if val.startswith(f"{branch}-{class_name}-Sem{sem}"):
-                        schedule[day_name][TIME_SLOT_KEYS[i]] = faculty
+                        schedule[day_name][get_time_slot_keys()[i]] = faculty
 
         # Prepare response data
         response_data = {
@@ -668,7 +656,7 @@ def fetch_full_timetable():
         faculty_tt_col = db.faculty_timetable
 
         # Initialize empty schedule with detailed structure
-        schedule = {day: {slot: {"faculty": "free", "subject": "", "room": ""} for slot in TIME_SLOT_KEYS} for day in DAYS}
+        schedule = {day: {slot: {"faculty": "free", "subject": "", "room": ""} for slot in get_time_slot_keys()} for day in DAYS}
 
         for faculty in allowed_faculty:
             doc = faculty_tt_col.find_one({"_id": faculty})
@@ -711,7 +699,7 @@ def fetch_full_timetable():
                         if room:
                             room = room.replace('room', '').replace('Room', '').strip()
                         
-                        schedule[day_name][TIME_SLOT_KEYS[i]] = {
+                        schedule[day_name][get_time_slot_keys()[i]] = {
                             "faculty": faculty_name,
                             "faculty_id": faculty,
                             "subject": subject,
@@ -823,7 +811,7 @@ def delete_timetable():
 
             # Remove lectures matching this class
             for day in normalized_tt:
-                for i in range(TOTAL_SLOTS):
+                for i in range(get_slots_per_day()):
                     if normalized_tt[day][i].startswith(lecture_prefix):
                         normalized_tt[day][i] = "free"
                         updated = True
@@ -1134,3 +1122,139 @@ def fetch_allowed_subjects():
     except Exception as e:
         print("ERROR in fetch_allowed_subjects:", e)
         return jsonify({"error": "Internal server error", "details": str(e)}), 500
+
+# ===============================
+# =        PDF EXPORT           =
+# ===============================
+def export_initials(text):
+    words = [w for w in str(text).replace("&", " ").split() if w[:1].isalnum()]
+    return "".join(w[0] for w in words).upper()[:6] or str(text)[:6].upper()
+
+
+def build_subject_lookup():
+    """subject token (code / name / slug, lower-case) -> subject info"""
+    lookup = {}
+    for s in db.subjects.find({}):
+        info = {
+            "code": str(s.get("_id", "")),
+            "name": s.get("name") or str(s.get("_id", "")),
+            "slug": s.get("slug") or export_initials(s.get("name") or s.get("_id", "")),
+        }
+        for key in (info["code"], s.get("name"), s.get("slug")):
+            if key:
+                lookup.setdefault(str(key).strip().lower(), info)
+    return lookup
+
+
+def build_room_lookup():
+    """room name (lower-case) -> {floor, is_lab}"""
+    lookup = {}
+    for r in db.rooms.find({}):
+        name = str(r.get("_id", "")).strip()
+        lookup[name.lower()] = {
+            "floor": r.get("floor"),
+            "is_lab": bool(r.get("is_lab")) or str(r.get("type", "")).lower() == "lab",
+        }
+    return lookup
+
+
+# GET: /api/timetable/export-data?branch=&sem=
+def export_timetable_data():
+    """Everything the PDF export needs for one branch + semester (all divisions)"""
+    from app.utils.timetable_settings import get_timetable_settings, get_class_slots
+
+    try:
+        branch = (request.args.get("branch") or "").strip()
+        sem = request.args.get("sem")
+        if not branch or not sem:
+            return jsonify({"success": False, "error": "Missing branch or sem"}), 400
+        try:
+            sem = int(sem)
+        except ValueError:
+            return jsonify({"success": False, "error": "sem must be a number"}), 400
+
+        class_docs = list(db.classwise_faculty.find({"branch": branch, "sem": sem}))
+        if not class_docs:
+            return jsonify({"success": False, "error": f"No timetable found for {branch} Sem {sem}"}), 404
+
+        class_docs.sort(key=lambda d: (len(str(d.get("class", ""))), str(d.get("class", ""))))
+
+        settings = get_timetable_settings()
+        slots = get_class_slots(branch, sem)
+        slot_times = settings["slot_times"][:slots]
+
+        subjects = build_subject_lookup()
+        rooms = build_room_lookup()
+
+        faculty_ids = sorted({f for d in class_docs for f in d.get("allowed_faculty", [])})
+        faculty_docs = {f["_id"]: f for f in db.faculty_timetable.find({"_id": {"$in": faculty_ids}})}
+
+        divisions = []
+        legend = {}
+        for class_doc in class_docs:
+            class_name = class_doc.get("class", "")
+            prefix = f"{branch}-{class_name}-Sem{sem}-"
+            grid = {day: [None] * slots for day in DAYS_MAP.values()}
+
+            for fac_id in class_doc.get("allowed_faculty", []):
+                fac_doc = faculty_docs.get(fac_id)
+                if not fac_doc:
+                    continue
+                for day in DAYS_MAP.values():
+                    day_slots = (fac_doc.get("timetable") or {}).get(day) or []
+                    for i in range(min(slots, len(day_slots))):
+                        lecture = day_slots[i]
+                        if not isinstance(lecture, str) or not lecture.startswith(prefix):
+                            continue
+
+                        parts = lecture.split("-")
+                        token = parts[4].strip() if len(parts) > 4 else ""
+                        room = "-".join(parts[5:]).strip() if len(parts) > 5 else ""
+                        subject = subjects.get(token.lower()) or {
+                            "code": "", "name": token or "-", "slug": export_initials(token) if token else "-",
+                        }
+                        room_info = rooms.get(room.lower(), {})
+
+                        cell = grid[day][i]
+                        if cell is None:
+                            cell = grid[day][i] = {
+                                "subject_code": subject["code"],
+                                "subject_name": subject["name"],
+                                "subject_slug": subject["slug"],
+                                "faculty_ids": [],
+                                "room": room,
+                                "floor": room_info.get("floor"),
+                                "is_lab": room_info.get("is_lab", room.upper().startswith("LAB")),
+                            }
+                        if fac_id not in cell["faculty_ids"]:
+                            cell["faculty_ids"].append(fac_id)
+
+                        entry = legend.setdefault(subject["slug"], {
+                            "subject_code": subject["code"],
+                            "subject_name": subject["name"],
+                            "subject_slug": subject["slug"],
+                            "faculty_ids": [],
+                        })
+                        if fac_id not in entry["faculty_ids"]:
+                            entry["faculty_ids"].append(fac_id)
+
+            divisions.append({"class": class_name, "timetable": grid})
+
+        faculty_names = {fid: (faculty_docs.get(fid) or {}).get("name", fid) for fid in faculty_ids}
+        legend_rows = sorted(legend.values(), key=lambda e: (e["subject_code"] or "~", e["subject_name"]))
+        for row in legend_rows:
+            row["faculty_names"] = [faculty_names.get(f, f) for f in row["faculty_ids"]]
+
+        return jsonify({
+            "success": True,
+            "branch": branch,
+            "sem": sem,
+            "slots": slots,
+            "slot_times": slot_times,
+            "divisions": divisions,
+            "legend": legend_rows,
+        }), 200
+
+    except Exception as e:
+        print("ERROR:", e)
+        return jsonify({"success": False, "error": "Internal server error"}), 500

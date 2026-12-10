@@ -7,7 +7,8 @@ from app.controllers.timetable_controller import (
     fetch_allowed_faculty,
     fetch_full_timetable,
     fullsave_timetable,
-    fetch_allowed_subjects
+    fetch_allowed_subjects,
+    export_timetable_data
 )
 from app.controllers.create_timetable import auto_generate_timetable,  auto_generate_branch_timetable
 from app.middlewares.auth_middleware import token_required
@@ -38,6 +39,11 @@ def save():
 @is_admin_required
 def savefull():
     return fullsave_timetable()
+
+@timetable_bp.route("/export-data", methods=["GET"])
+@token_required
+def exportdata():
+    return export_timetable_data()
 
 @timetable_bp.route("/fetchtimetable", methods=["GET"])
 @token_required

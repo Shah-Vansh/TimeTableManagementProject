@@ -27,6 +27,11 @@ FACULTY_TIMETABLE_SCHEMA = {
                     "sat": {"bsonType": "array", "items": {"bsonType": "string"}}
                 },
                 "description": "Day-wise timetable with periods"
+            },
+            "max_weekly_lectures": {
+                "bsonType": ["int", "null"],
+                "minimum": 0,
+                "description": "Max lectures per week across all classes (null = no limit)"
             }
         }
     }

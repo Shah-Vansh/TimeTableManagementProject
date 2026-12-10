@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 export default function PreviewTimetable() {
   const location = useLocation();
@@ -51,13 +52,6 @@ export default function PreviewTimetable() {
     "Thursday",
     "Friday",
     "Saturday",
-  ];
-  const timeSlots = [
-    { label: "9:00 - 10:00", value: "Time Slot 1" },
-    { label: "10:00 - 11:00", value: "Time Slot 2" },
-    { label: "11:45 - 12:45", value: "Time Slot 3" },
-    { label: "12:45 - 01:45", value: "Time Slot 4" },
-    { label: "02:00 - 03:00", value: "Time Slot 5" },
   ];
 
   const divisions = [
@@ -102,6 +96,11 @@ export default function PreviewTimetable() {
   ======================= */
   const [sem, setSem] = useState(location.state?.sem || 1);
   const [branch, setBranch] = useState(location.state?.branch || "CSE");
+  const { timeSlots: settingsSlots, loading: settingsLoading } = useTimetableSettings(branch, sem);
+  const timeSlots = settingsSlots.map((slot) => ({
+    label: slot.time || slot.label,
+    value: slot.value,
+  }));
   const [selectedDivisions, setSelectedDivisions] = useState([]);
   const [allSchedules, setAllSchedules] = useState({});
   const [isLoading, setIsLoading] = useState(false);
@@ -141,7 +140,7 @@ export default function PreviewTimetable() {
     Object.values(allSchedules).forEach((schedule) => {
       days.forEach((day) => {
         timeSlots.forEach((slot) => {
-          const faculty = schedule[day][slot.value];
+          const faculty = schedule[day]?.[slot.value] || "free";
           if (faculty === "free") {
             totalFreeSlots++;
           } else {
@@ -366,7 +365,7 @@ export default function PreviewTimetable() {
       days.forEach((day) => {
         content += `${day.toUpperCase()}\n`;
         timeSlots.forEach((slot) => {
-          const faculty = schedule[day][slot.value];
+          const faculty = schedule[day]?.[slot.value] || "free";
           content += `  ${slot.label}: ${
             faculty === "free" ? "Free Slot" : faculty
           }\n`;
@@ -477,7 +476,7 @@ export default function PreviewTimetable() {
     days.forEach((day) => {
       filtered[day] = {};
       timeSlots.forEach((slot) => {
-        const faculty = schedule[day][slot.value];
+        const faculty = schedule[day]?.[slot.value] || "free";
         if (showEmptySlots || faculty !== "free") {
           if (searchQuery) {
             const query = searchQuery.toLowerCase();
@@ -502,10 +501,11 @@ export default function PreviewTimetable() {
        INITIAL LOAD
   ======================= */
   useEffect(() => {
-    if (branch.trim()) {
+    // Wait for the slot settings so schedules are built with the right slot count
+    if (branch.trim() && !settingsLoading) {
       fetchAllDivisionsTimetable();
     }
-  }, [sem, branch]);
+  }, [sem, branch, settingsLoading]);
 
   /* =======================
    RENDER DIVISION TIMETABLE

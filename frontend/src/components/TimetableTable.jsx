@@ -1,5 +1,6 @@
 import React from "react";
 import { Clock, Eye, EyeOff } from "lucide-react";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 const TimetableTable = ({ 
   timetable = {}, 
@@ -19,13 +20,8 @@ const TimetableTable = ({
     "Sat": "Saturday"
   };
   
-  const timeSlots = [
-    { label: "Lecture 1", time: "9:00 - 10:00" },
-    { label: "Lecture 2", time: "10:00 - 11:00" },
-    { label: "Lecture 3", time: "11:45 - 12:45" },
-    { label: "Lecture 4", time: "12:45 - 1:45" },
-    { label: "Lecture 5", time: "2:00 - 3:00" },
-  ];
+  // Slots per day and their times come from the admin timetable settings
+  const { timeSlots } = useTimetableSettings();
 
   const getCellColor = (lecture) => {
     if (lecture === "free" || !lecture) return "bg-gray-50";

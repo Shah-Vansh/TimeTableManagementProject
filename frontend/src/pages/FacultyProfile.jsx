@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 import TimetableTable from "../components/TimetableTable";
 
 export default function FacultyProfile() {
@@ -54,6 +55,7 @@ export default function FacultyProfile() {
   const [isSaving, setIsSaving] = useState(false);
   const [alert, setAlert] = useState(null);
   const [showEmptySlots, setShowEmptySlots] = useState(true);
+  const { timeSlots: configuredSlots } = useTimetableSettings();
   const [showPassword, setShowPassword] = useState(false);
 
   // Password form state
@@ -353,13 +355,9 @@ export default function FacultyProfile() {
       .join("|")}\n`;
 
     // Rows
-    const timeSlots = [
-      { time: "9:00 - 10:00" },
-      { time: "10:00 - 11:00" },
-      { time: "11:00 - 12:00" },
-      { time: "12:00 - 1:00" },
-      { time: "1:00 - 2:00" },
-    ];
+    const timeSlots = configuredSlots.map((slot) => ({
+      time: slot.time || slot.label,
+    }));
 
     timeSlots.forEach((slot, timeIndex) => {
       content += `${slot.time.padEnd(11)} | `;

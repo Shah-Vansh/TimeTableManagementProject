@@ -42,6 +42,7 @@ import {
 import api from "../configs/api";
 import TimetableTable from "../components/TimetableTable";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 export default function FacultyTimetable() {
   const { facultyId } = useParams();
@@ -54,6 +55,7 @@ export default function FacultyTimetable() {
   const [showEmptySlots, setShowEmptySlots] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [alert, setAlert] = useState(null);
+  const { timeSlots: configuredSlots } = useTimetableSettings();
   const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   const dayKeys = {
     "Monday": "mon",
@@ -181,13 +183,7 @@ export default function FacultyTimetable() {
       'sat': 'Saturday'
     };
     
-    const timeSlots = [
-      { label: "9:00 - 10:00" },
-      { label: "10:00 - 11:00" },
-      { label: "11:00 - 12:00" },
-      { label: "12:00 - 1:00" },
-      { label: "1:00 - 2:00" },
-    ];
+    const timeSlots = configuredSlots.map((slot) => ({ label: slot.time }));
 
     daysArray.forEach(dayKey => {
       const daySchedule = faculty.timetable[dayKey] || [];

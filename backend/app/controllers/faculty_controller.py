@@ -1,5 +1,6 @@
 from flask import Blueprint, request, jsonify, request
 from app.database.mongo import db
+from app.utils.timetable_settings import empty_week
 from app.controllers.user_controller import generate_password_hash
 from bson import ObjectId
 import re
@@ -10,6 +11,23 @@ import string
 # ===============================
 # =          HELPERS            =
 # ===============================
+def parse_max_weekly_lectures(value):
+    """
+    Validate a faculty's weekly lecture limit.
+    None / "" means no limit. Returns (value, error_message).
+    """
+    if value is None or value == "":
+        return None, None
+    if isinstance(value, bool):
+        return None, "max_weekly_lectures must be a whole number"
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return None, "max_weekly_lectures must be a whole number"
+    if value < 0:
+        return None, "max_weekly_lectures cannot be negative"
+    return value, None
+
 
 def generate_strong_password(length=12):
     """
@@ -54,7 +72,8 @@ def get_all_faculties():
                 '_id': 1,
                 'name': 1,
                 'timetable': 1,
-                'isAdmin': 1
+                'isAdmin': 1,
+                'max_weekly_lectures': 1
             }
         ))
         
@@ -68,7 +87,8 @@ def get_all_faculties():
                 'faculty_id': str(faculty_id),
                 'name': faculty.get('name', 'Unknown Faculty'),
                 'timetable': faculty.get('timetable', {}),
-                'isAdmin': faculty.get('isAdmin', False) 
+                'isAdmin': faculty.get('isAdmin', False),
+                'max_weekly_lectures': faculty.get('max_weekly_lectures')
             }
             formatted_faculties.append(formatted_faculty)
         
@@ -147,6 +167,13 @@ def create_faculty():
                 'error': f'Faculty with ID "{faculty_id}" already exists'
             }), 409
         
+        max_weekly_lectures, limit_error = parse_max_weekly_lectures(data.get('max_weekly_lectures'))
+        if limit_error:
+            return jsonify({
+                'success': False,
+                'error': limit_error
+            }), 400
+
         # Generate strong password
         generated_password = generate_password_hash(faculty_id+"@NLJIET",  method="pbkdf2:sha256")
         
@@ -155,15 +182,9 @@ def create_faculty():
             '_id': faculty_id,
             'name': faculty_name.strip(),
             'password': generated_password,  # Store plain password (consider hashing in production)
-            'timetable': {
-                'mon': ['free'] * 5,
-                'tue': ['free'] * 5,
-                'wed': ['free'] * 5,
-                'thu': ['free'] * 5,
-                'fri': ['free'] * 5,
-                'sat': ['free'] * 5
-            },
-            "isAdmin": False
+            'timetable': empty_week(),
+            "isAdmin": False,
+            "max_weekly_lectures": max_weekly_lectures
         }
         
         # Insert into database
@@ -223,7 +244,8 @@ def get_faculty(faculty_id):
                 'faculty_id': faculty['_id'],
                 'name': faculty.get('name', ''),
                 'timetable': faculty.get('timetable', {}),
-                'isAdmin': faculty.get('isAdmin')
+                'isAdmin': faculty.get('isAdmin'),
+                'max_weekly_lectures': faculty.get('max_weekly_lectures')
             }
         }), 200
         
@@ -268,6 +290,15 @@ def update_faculty(faculty_id):
         if 'name' in data:
             update_data['name'] = data['name'].strip()
         
+        if 'max_weekly_lectures' in data:
+            max_weekly_lectures, limit_error = parse_max_weekly_lectures(data['max_weekly_lectures'])
+            if limit_error:
+                return jsonify({
+                    'success': False,
+                    'error': limit_error
+                }), 400
+            update_data['max_weekly_lectures'] = max_weekly_lectures
+
         if 'timetable' in data:
             # Validate timetable structure
             timetable = data['timetable']

@@ -60,6 +60,7 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 export default function FullTimetable() {
   const location = useLocation();
@@ -74,13 +75,7 @@ export default function FullTimetable() {
     "Saturday",
   ];
 
-  const timeSlots = [
-    { label: "Lecture 1", value: "Time Slot 1" },
-    { label: "Lecture 2", value: "Time Slot 2" },
-    { label: "Lecture 3", value: "Time Slot 3" },
-    { label: "Lecture 4", value: "Time Slot 4" },
-    { label: "Lecture 5", value: "Time Slot 5" },
-  ];
+  // Lecture slots per day come from the admin timetable settings
 
   const branchOptions = ["CSE", "CSE(AIML)", "DS", "IT"];
   const divisionOptions = [
@@ -163,6 +158,7 @@ export default function FullTimetable() {
   ======================= */
   const [sem, setSem] = useState(location.state?.sem || 1);
   const [branch, setBranch] = useState(location.state?.branch || "CSE");
+  const { timeSlots, loading: settingsLoading } = useTimetableSettings(branch, sem);
   const [selectedDivisions, setSelectedDivisions] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
@@ -2662,6 +2658,8 @@ Generated on: ${new Date().toLocaleString()}
    INITIAL LOAD
   ======================= */
   useEffect(() => {
+    // Wait for the slot settings so fetched timetables use the right slot count
+    if (settingsLoading) return;
     if (isInitialLoad && location.state?.branch && location.state?.sem) {
       fetchAllSubjects();
       fetchAllRooms(); // Fetch rooms from backend
@@ -2670,7 +2668,7 @@ Generated on: ${new Date().toLocaleString()}
       fetchAllExistingTimetables();
       setIsInitialLoad(false);
     }
-  }, []);
+  }, [settingsLoading]);
 
   useEffect(() => {
     if (branch && sem) {

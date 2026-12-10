@@ -25,6 +25,7 @@ def create_app():
     from app.routes.telegram_routes import telegram_bp
     from app.routes.subject_routes import subject_bp
     from app.routes.room_routes import room_bp
+    from app.routes.settings_routes import settings_bp
 
     # register blueprints
     app.register_blueprint(main_bp)
@@ -35,5 +36,6 @@ def create_app():
     app.register_blueprint(swap_bp, url_prefix="/api")
     app.register_blueprint(telegram_bp)
     app.register_blueprint(room_bp)
+    app.register_blueprint(settings_bp, url_prefix="/api/settings")
 
     return app

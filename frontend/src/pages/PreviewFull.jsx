@@ -53,6 +53,8 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import ExportPdfModal from "../components/ExportPdfModal";
+import { useTimetableSettings } from "../configs/timetableSettings";
 
 export default function PreviewFullTimetable() {
   const location = useLocation();
@@ -60,14 +62,6 @@ export default function PreviewFullTimetable() {
 
   const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   
-  const timeSlots = [
-    { label: "9:00 - 10:00", value: "Time Slot 1" },
-    { label: "10:00 - 11:00", value: "Time Slot 2" },
-    { label: "11:45 - 12:45", value: "Time Slot 3" },
-    { label: "12:45 - 01:45", value: "Time Slot 4" },
-    { label: "02:00 - 03:00", value: "Time Slot 5" },
-  ];
-
   const divisions = ["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10", "D11", "D12"];
 
   const branchColors = {
@@ -99,6 +93,11 @@ export default function PreviewFullTimetable() {
   ======================= */
   const [sem, setSem] = useState(location.state?.sem || 1);
   const [branch, setBranch] = useState(location.state?.branch || "CSE");
+  const { timeSlots: settingsSlots, loading: settingsLoading } = useTimetableSettings(branch, sem);
+  const timeSlots = settingsSlots.map((slot) => ({
+    label: slot.time || slot.label,
+    value: slot.value,
+  }));
   const [selectedDivisions, setSelectedDivisions] = useState([]);
   const [allSchedules, setAllSchedules] = useState({});
   const [isLoading, setIsLoading] = useState(false);
@@ -123,6 +122,7 @@ export default function PreviewFullTimetable() {
   const [availableSubjects, setAvailableSubjects] = useState([]);
   const [availableRooms, setAvailableRooms] = useState([]);
   const [alert, setAlert] = useState(null);
+  const [showPdfExport, setShowPdfExport] = useState(false);
   
   // New state for subject mapping - MODIFIED TO STORE SLUG
   const [subjectMap, setSubjectMap] = useState({}); // subject_code -> {slug, name}
@@ -257,7 +257,7 @@ export default function PreviewFullTimetable() {
     Object.values(allSchedules).forEach((schedule) => {
       days.forEach((day) => {
         timeSlots.forEach((slot) => {
-          const slotData = schedule[day][slot.value];
+          const slotData = schedule[day]?.[slot.value];
           if (slotData && slotData.faculty !== "free") {
             totalAssignedSlots++;
             allFaculty.add(slotData.faculty);
@@ -448,8 +448,8 @@ export default function PreviewFullTimetable() {
       days.forEach((day) => {
         content += `${day.toUpperCase()}\n`;
         timeSlots.forEach((slot) => {
-          const slotData = schedule[day][slot.value];
-          if (slotData.faculty === "free") {
+          const slotData = schedule[day]?.[slot.value];
+          if (!slotData || slotData.faculty === "free") {
             content += `  ${slot.label}: FREE\n`;
           } else {
             const subjectSlug = getSubjectSlug(slotData.subject);
@@ -519,7 +519,12 @@ export default function PreviewFullTimetable() {
     days.forEach((day) => {
       filtered[day] = {};
       timeSlots.forEach((slot) => {
-        const slotData = schedule[day][slot.value];
+        const slotData = schedule[day]?.[slot.value] || {
+          faculty: "free",
+          subject: "",
+          room: "",
+          faculty_id: "",
+        };
         if (showEmptySlots || slotData.faculty !== "free") {
           if (searchQuery) {
             const query = searchQuery.toLowerCase();
@@ -552,13 +557,14 @@ export default function PreviewFullTimetable() {
        INITIAL LOAD
   ======================= */
   useEffect(() => {
-    if (branch.trim()) {
+    // Wait for the slot settings so schedules are built with the right slot count
+    if (branch.trim() && !settingsLoading) {
       // Fetch subjects first
       fetchAllSubjects();
       // Then fetch timetables
       fetchAllDivisionsTimetable();
     }
-  }, [sem, branch]);
+  }, [sem, branch, settingsLoading]);
 
   /* =======================
    RENDER SLOT CONTENT - MODIFIED TO SHOW SLUG
@@ -809,6 +815,13 @@ export default function PreviewFullTimetable() {
 
       <div className="relative z-10 max-w-7xl mx-auto print:max-w-none">
         {/* Alert Component */}
+        <ExportPdfModal
+          isOpen={showPdfExport}
+          onClose={() => setShowPdfExport(false)}
+          branch={branch}
+          sem={sem}
+        />
+
         {alert && (
           <Alert
             main={alert.main}
@@ -1062,6 +1075,19 @@ export default function PreviewFullTimetable() {
               >
                 <FileText className="w-4 h-4" />
                 Export All
+              </button>
+
+              <button
+                onClick={() => setShowPdfExport(true)}
+                disabled={Object.keys(allSchedules).length === 0}
+                className={`px-4 py-3 rounded-lg font-medium flex items-center gap-2 ${
+                  Object.keys(allSchedules).length === 0
+                    ? "bg-gray-100 text-gray-400 cursor-not-allowed"
+                    : "bg-gradient-to-r from-rose-600 to-rose-700 text-white hover:from-rose-700 hover:to-rose-800"
+                }`}
+              >
+                <Download className="w-4 h-4" />
+                Export PDF
               </button>
 
               <button

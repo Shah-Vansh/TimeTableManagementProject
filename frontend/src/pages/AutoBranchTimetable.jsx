@@ -49,22 +49,24 @@ import {
 } from "lucide-react";
 import api from "../configs/api";
 import Alert from "../components/Alert";
+import { useTimetableSettings } from "../configs/timetableSettings";
+
+const isLabRoomName = (room) => String(room).toLowerCase().includes("lab");
 
 export default function AutoBranchTimetable() {
   const navigate = useNavigate();
 
   const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-  const timeSlots = [
-    { label: "Lecture 1", value: "Time Slot 1" },
-    { label: "Lecture 2", value: "Time Slot 2" },
-    { label: "Lecture 3", value: "Time Slot 3" },
-    { label: "Lecture 4", value: "Time Slot 4" },
-  ];
+  // Slots per day and slot times come from the global timetable settings
 
   const branchOptions = ["CSE", "CSE(AIML)", "DS", "IT"];
   const divisionOptions = ["D1", "D2", "D3", "D4", "D5", "D6"];
-  const subjectTypeOptions = ["theory", "practical"];
-  
+  const freeLimitScopeOptions = [
+    { value: "division", label: "Division" },
+    { value: "semester", label: "Semester" },
+    { value: "branch", label: "Branch" },
+  ];
+
   // Default room options (fallback)
   const defaultRooms = [
     "101", "102", "103", "104", "105", "106",
@@ -78,10 +80,13 @@ export default function AutoBranchTimetable() {
   ======================= */
   const [sem, setSem] = useState(1);
   const [branch, setBranch] = useState("CSE");
+  const { timeSlots, slotsPerDay } = useTimetableSettings(branch, sem);
   const [divisions, setDivisions] = useState([]);
   const [sharedRooms, setSharedRooms] = useState(["101", "102", "201", "202", "Lab 1", "Lab 2"]);
   const [lecturesPerDay, setLecturesPerDay] = useState(4);
-  const [maxFreeLectures, setMaxFreeLectures] = useState(6);
+  const [maxFreePerDay, setMaxFreePerDay] = useState(1);
+  const [maxFreePerWeek, setMaxFreePerWeek] = useState(""); // empty = no limit
+  const [freeLimitScope, setFreeLimitScope] = useState("division");
   const [isLoading, setIsLoading] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatedResults, setGeneratedResults] = useState(null);
@@ -123,9 +128,32 @@ export default function AutoBranchTimetable() {
   const token = localStorage.getItem("token");
 
   // Show alert message
-  const showAlert = (main, info, type) => {
+  const showAlert = (main, info, type, duration = 5000) => {
     setAlert({ main, info, type });
-    setTimeout(() => setAlert(null), 5000);
+    setTimeout(() => setAlert(null), duration);
+  };
+
+  // Show a list of messages in one alert (one line per message)
+  const showErrorList = (main, messages) => {
+    const list = (messages || []).filter(Boolean);
+    if (list.length <= 1) {
+      showAlert(main, list[0] || "Unknown error occurred", "error", 8000);
+      return;
+    }
+    const shown = list.slice(0, 8);
+    showAlert(
+      main,
+      <>
+        {shown.map((msg, i) => (
+          <span key={i} className="block">• {msg}</span>
+        ))}
+        {list.length > shown.length && (
+          <span className="block">…and {list.length - shown.length} more</span>
+        )}
+      </>,
+      "error",
+      12000
+    );
   };
 
   /* =======================
@@ -619,8 +647,8 @@ export default function AutoBranchTimetable() {
         {
           subject_name: subjectOptions[0]?.name || "Mathematics",
           subject_code: subjectOptions[0]?.subject_code || "3160051",
-          weekly_hours: 4,
-          subject_type: "theory",
+          lab_hours: 0,
+          class_hours: 4,
           faculty_id: facultyList[0]?.id || "FAC001",
           schedule_in_pairs: subjectOptions[0]?.schedule_in_pairs || false // NEW: Add pair scheduling
         }
@@ -658,8 +686,8 @@ export default function AutoBranchTimetable() {
     newDivisions[divisionIndex].subjects.push({
       subject_name: subjectOptions[0]?.name || "New Subject",
       subject_code: subjectOptions[0]?.subject_code || "3160051",
-      weekly_hours: 3,
-      subject_type: "theory",
+      lab_hours: 0,
+      class_hours: 3,
       faculty_id: facultyList[0]?.id || "FAC001",
       schedule_in_pairs: subjectOptions[0]?.schedule_in_pairs || false // NEW: Add pair scheduling
     });
@@ -692,6 +720,10 @@ export default function AutoBranchTimetable() {
         newDivisions[divisionIndex].subjects[subjectIndex].subject_code = selectedSubject.subject_code;
         // NEW: Also copy the schedule_in_pairs setting from the selected subject
         newDivisions[divisionIndex].subjects[subjectIndex].schedule_in_pairs = selectedSubject.schedule_in_pairs || false;
+        // Keep the hours already typed; fill defaults only when the row has none
+        const row = newDivisions[divisionIndex].subjects[subjectIndex];
+        if (row.lab_hours === undefined || row.lab_hours === "") row.lab_hours = 0;
+        if (row.class_hours === undefined || row.class_hours === "") row.class_hours = 3;
       }
     } else {
       newDivisions[divisionIndex].subjects[subjectIndex][field] = value;
@@ -737,16 +769,17 @@ export default function AutoBranchTimetable() {
         {
           subject_name: subjectOptions[0]?.name || "Mathematics",
           subject_code: subjectOptions[0]?.subject_code || "3160051",
-          weekly_hours: 4,
-          subject_type: "theory",
+          lab_hours: 0,
+          class_hours: 4,
           faculty_id: facultyList[0]?.id || "FAC001",
           schedule_in_pairs: subjectOptions[0]?.schedule_in_pairs || false
         },
         {
           subject_name: subjectOptions[1]?.name || "Programming",
           subject_code: subjectOptions[1]?.subject_code || "3160052",
-          weekly_hours: 3,
-          subject_type: "practical",
+          // Was a "practical" subject: start it as a lab subject
+          lab_hours: 2,
+          class_hours: 0,
           faculty_id: facultyList[1]?.id || "FAC002",
           schedule_in_pairs: subjectOptions[1]?.schedule_in_pairs || false
         }
@@ -789,11 +822,6 @@ export default function AutoBranchTimetable() {
           return false;
         }
 
-        if (!subject.weekly_hours || subject.weekly_hours < 1) {
-          showAlert("Invalid hours", `Subject ${subject.subject_name} has invalid weekly hours`, "error");
-          return false;
-        }
-
         if (!subject.faculty_id || subject.faculty_id.trim() === "") {
           showAlert("Missing faculty", `Subject ${subject.subject_name} has no faculty assigned`, "error");
           return false;
@@ -806,12 +834,119 @@ export default function AutoBranchTimetable() {
       return false;
     }
 
+    // Scheduling rules (the backend checks the same ones)
+    const errors = [];
+    const lpd = Number(lecturesPerDay);
+    const freePerDay = Number(maxFreePerDay);
+
+    if (!Number.isInteger(lpd) || lpd < 1 || lpd > slotsPerDay) {
+      errors.push(`Lectures per day must be between 1 and ${slotsPerDay}`);
+    }
+    if (!Number.isInteger(freePerDay) || freePerDay < 0 || freePerDay > lpd) {
+      errors.push(`Max free lectures per day must be between 0 and ${lpd || 0}`);
+    }
+    if (String(maxFreePerWeek).trim() !== "") {
+      const perWeek = Number(maxFreePerWeek);
+      if (!Number.isInteger(perWeek) || perWeek < 0) {
+        errors.push("Max free lectures per week must be a whole number (or empty for no limit)");
+      }
+    }
+
+    sharedRooms.forEach((room) => {
+      if (String(room).includes("-")) errors.push(`Room "${room}" must not contain "-"`);
+    });
+
+    const maxPerDivision = days.length * lpd;
+    const minPerDivision = days.length * (lpd - freePerDay);
+
+    for (const division of divisions) {
+      const cname = division.class_name;
+      if (cname.includes("-")) errors.push(`Division name "${cname}" must not contain "-"`);
+
+      const divRooms = [...sharedRooms, ...(division.rooms || [])];
+      (division.rooms || []).forEach((room) => {
+        if (String(room).includes("-")) errors.push(`${cname}: room "${room}" must not contain "-"`);
+      });
+
+      let total = 0;
+      let needsLab = false;
+      let needsClass = false;
+
+      for (const subject of division.subjects) {
+        const name = subject.subject_name || subject.subject_code;
+        const lab = Number(subject.lab_hours || 0);
+        const cls = Number(subject.class_hours || 0);
+
+        if (String(subject.subject_name || "").includes("-")) {
+          errors.push(`${cname}: subject name "${subject.subject_name}" must not contain "-"`);
+        }
+        if (!Number.isInteger(lab) || !Number.isInteger(cls) || lab < 0 || cls < 0) {
+          errors.push(`${cname} / ${name}: lab and class hours must be whole numbers ≥ 0`);
+          continue;
+        }
+        if (lab + cls <= 0) {
+          errors.push(`${cname} / ${name}: total hours (lab + class) must be more than 0`);
+          continue;
+        }
+        if (subject.schedule_in_pairs) {
+          if (lab % 2 !== 0 || cls % 2 !== 0) {
+            errors.push(`${cname} / ${name}: paired subjects need even lab and class hours`);
+          }
+          if (lab + cls > 12) {
+            errors.push(`${cname} / ${name}: paired subjects can have at most 12 hours (one 2-lecture block per day)`);
+          }
+        } else if (lab + cls > days.length) {
+          errors.push(`${cname} / ${name}: individual subjects can have at most ${days.length} hours (one lecture per day)`);
+        }
+
+        total += lab + cls;
+        if (lab > 0) needsLab = true;
+        if (cls > 0) needsClass = true;
+      }
+
+      if (lpd > 0 && total > maxPerDivision) {
+        errors.push(`${cname}: ${total}h total exceeds the ${maxPerDivision}h available (${days.length} days × ${lpd} lectures)`);
+      }
+      if (lpd > 0 && total < minPerDivision) {
+        errors.push(`${cname}: ${total}h total is below the ${minPerDivision}h needed (only ${freePerDay} free lecture(s) per day allowed)`);
+      }
+      if (needsLab && !divRooms.some(isLabRoomName)) {
+        errors.push(`${cname}: has lab hours but no lab room (room name containing "lab") is selected`);
+      }
+      if (needsClass && divRooms.every(isLabRoomName)) {
+        errors.push(`${cname}: has class hours but no classroom (non-lab room) is selected`);
+      }
+    }
+
+    if (errors.length > 0) {
+      showErrorList("Please fix these settings", errors);
+      return false;
+    }
+
     return true;
   };
 
   /* =======================
    GENERATE TIMETABLES
   ======================= */
+  // Show the backend's error list and any partial results it sent back
+  const showGenerationFailure = (data, fallbackMessage) => {
+    const errors = Array.isArray(data?.errors) && data.errors.length > 0
+      ? data.errors
+      : [data?.error || fallbackMessage || "Unknown error occurred"];
+    showErrorList("Generation Failed", errors);
+
+    if (data?.partial_results) {
+      setGeneratedResults({
+        success: false,
+        divisions: data.partial_results,
+        warnings: data.warnings || []
+      });
+      setShowResults(true);
+      setViewMode("results");
+    }
+  };
+
   const handleGenerateTimetables = async () => {
     if (!validateInputs()) return;
 
@@ -828,8 +963,8 @@ export default function AutoBranchTimetable() {
           subjects: div.subjects.map(sub => ({
             subject_name: sub.subject_name,
             subject_code: sub.subject_code,
-            weekly_hours: parseInt(sub.weekly_hours),
-            subject_type: sub.subject_type,
+            lab_hours: parseInt(sub.lab_hours) || 0,
+            class_hours: parseInt(sub.class_hours) || 0,
             faculty_id: sub.faculty_id,
             schedule_in_pairs: sub.schedule_in_pairs || false // NEW: Include pair scheduling flag
           })),
@@ -837,7 +972,10 @@ export default function AutoBranchTimetable() {
         })),
         shared_rooms: sharedRooms,
         lectures_per_day: parseInt(lecturesPerDay),
-        max_valid_free_lectures: parseInt(maxFreeLectures) // Fixed parameter name to match backend
+        max_free_per_day: parseInt(maxFreePerDay),
+        // Empty = no weekly limit
+        max_free_per_week: String(maxFreePerWeek).trim() === "" ? null : parseInt(maxFreePerWeek),
+        free_limit_scope: freeLimitScope
       };
 
       console.log("Generating with payload:", payload);
@@ -884,31 +1022,16 @@ export default function AutoBranchTimetable() {
           "success"
         );
       } else {
-        if (response.data.errors && response.data.errors.length > 0) {
-          showAlert(
-            "Generation Failed",
-            response.data.errors.join(", "),
-            "error"
-          );
-        } else {
-          showAlert("Generation Failed", "Unknown error occurred", "error");
-        }
-        
-        // Still show partial results if available
-        if (response.data.partial_results) {
-          setGeneratedResults({
-            success: false,
-            divisions: response.data.partial_results,
-            warnings: response.data.warnings || []
-          });
-          setShowResults(true);
-          setViewMode("results");
-        }
+        showGenerationFailure(response.data);
       }
     } catch (error) {
       console.error("Error generating timetables:", error);
-      const message = error.response?.data?.error || error.message || "Failed to generate timetables";
-      showAlert("Generation Failed", message, "error");
+      // 400 / 409 come back here with { success:false, error, errors, partial_results }
+      if (error.response?.data && typeof error.response.data === "object") {
+        showGenerationFailure(error.response.data, error.message);
+      } else {
+        showAlert("Generation Failed", error.message || "Failed to generate timetables", "error");
+      }
     } finally {
       setIsGenerating(false);
     }
@@ -1001,8 +1124,10 @@ export default function AutoBranchTimetable() {
   const resetForm = () => {
     setDivisions([]);
     setSharedRooms(["101", "102", "201", "202", "Lab 1", "Lab 2"]);
-    setLecturesPerDay(4);
-    setMaxFreeLectures(6);
+    setLecturesPerDay(Math.min(4, slotsPerDay));
+    setMaxFreePerDay(1);
+    setMaxFreePerWeek("");
+    setFreeLimitScope("division");
     setGeneratedResults(null);
     setShowResults(false);
     setViewMode("form");
@@ -1023,6 +1148,13 @@ export default function AutoBranchTimetable() {
       fetchExistingDivisions();
     }
   }, [branch, sem]);
+
+  // Lectures per day can never be more than the global slots per day
+  useEffect(() => {
+    if (slotsPerDay && Number(lecturesPerDay) > slotsPerDay) {
+      setLecturesPerDay(slotsPerDay);
+    }
+  }, [slotsPerDay, lecturesPerDay]);
 
   /* =======================
    FILTER SUBJECTS FOR MODAL
@@ -1665,7 +1797,7 @@ export default function AutoBranchTimetable() {
               </div>
 
               {/* Generation Settings */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
                     <Clock className="w-4 h-4 text-rose-600" />
@@ -1674,28 +1806,66 @@ export default function AutoBranchTimetable() {
                   <input
                     type="number"
                     min="1"
-                    max="8"
+                    max={slotsPerDay}
                     value={lecturesPerDay}
-                    onChange={(e) => setLecturesPerDay(e.target.value)}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setLecturesPerDay(value !== "" && Number(value) > slotsPerDay ? slotsPerDay : value);
+                    }}
                     className="w-full px-4 py-3 border border-rose-200 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500"
                   />
-                  <p className="text-xs text-gray-500 mt-2">Maximum lectures per day for each division</p>
+                  <p className="text-xs text-gray-500 mt-2">
+                    Lectures per day for each division (max {slotsPerDay} slots per day)
+                  </p>
                 </div>
 
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
                     <Activity className="w-4 h-4 text-amber-600" />
-                    Max Free Lectures
+                    Max Free Lectures / Day
                   </label>
                   <input
                     type="number"
                     min="0"
-                    max="24"
-                    value={maxFreeLectures}
-                    onChange={(e) => setMaxFreeLectures(e.target.value)}
+                    max={lecturesPerDay}
+                    value={maxFreePerDay}
+                    onChange={(e) => setMaxFreePerDay(e.target.value)}
                     className="w-full px-4 py-3 border border-amber-200 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
                   />
-                  <p className="text-xs text-gray-500 mt-2">Maximum allowed free slots per division</p>
+                  <p className="text-xs text-gray-500 mt-2">Free lectures allowed per division per day</p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-amber-600" />
+                    Max Free Lectures / Week
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="No limit"
+                    value={maxFreePerWeek}
+                    onChange={(e) => setMaxFreePerWeek(e.target.value)}
+                    className="w-full px-4 py-3 border border-amber-200 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
+                  />
+                  <p className="text-xs text-gray-500 mt-2">Leave empty for no weekly limit</p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-2">
+                    <Layers className="w-4 h-4 text-amber-600" />
+                    Weekly Limit Applies To
+                  </label>
+                  <select
+                    value={freeLimitScope}
+                    onChange={(e) => setFreeLimitScope(e.target.value)}
+                    className="w-full px-4 py-3 border border-amber-200 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
+                  >
+                    {freeLimitScopeOptions.map(option => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-gray-500 mt-2">Count free lectures per division, semester or branch</p>
                 </div>
               </div>
             </div>
@@ -2028,35 +2198,52 @@ export default function AutoBranchTimetable() {
                                     )}
                                   </div>
 
-                                  {/* Weekly Hours */}
-                                  <div>
-                                    <label className="block text-xs font-medium text-gray-700 mb-1">
-                                      Weekly Hours
-                                    </label>
-                                    <input
-                                      type="number"
-                                      min="1"
-                                      max="10"
-                                      value={subject.weekly_hours}
-                                      onChange={(e) => updateSubjectField(divIndex, subIndex, "weekly_hours", e.target.value)}
-                                      className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-                                    />
-                                  </div>
-
-                                  {/* Subject Type */}
-                                  <div>
-                                    <label className="block text-xs font-medium text-gray-700 mb-1">
-                                      Subject Type
-                                    </label>
-                                    <select
-                                      value={subject.subject_type}
-                                      onChange={(e) => updateSubjectField(divIndex, subIndex, "subject_type", e.target.value)}
-                                      className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-                                    >
-                                      {subjectTypeOptions.map(type => (
-                                        <option key={type} value={type}>{type}</option>
-                                      ))}
-                                    </select>
+                                  {/* Lab / Class Hours (total = lab + class) */}
+                                  <div className="lg:col-span-2">
+                                    <div className="grid grid-cols-3 gap-2">
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-700 mb-1">
+                                          Lab (W)
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step={subject.schedule_in_pairs ? 2 : 1}
+                                          max={subject.schedule_in_pairs ? 12 : 6}
+                                          value={subject.lab_hours ?? 0}
+                                          onChange={(e) => updateSubjectField(divIndex, subIndex, "lab_hours", e.target.value)}
+                                          className="w-full px-2 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-700 mb-1">
+                                          Class (Z)
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step={subject.schedule_in_pairs ? 2 : 1}
+                                          max={subject.schedule_in_pairs ? 12 : 6}
+                                          value={subject.class_hours ?? 0}
+                                          onChange={(e) => updateSubjectField(divIndex, subIndex, "class_hours", e.target.value)}
+                                          className="w-full px-2 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-700 mb-1">
+                                          Total (X)
+                                        </label>
+                                        <input
+                                          type="number"
+                                          readOnly
+                                          value={(parseInt(subject.lab_hours) || 0) + (parseInt(subject.class_hours) || 0)}
+                                          className="w-full px-2 py-2 border border-gray-200 rounded-lg text-sm bg-gray-50 text-gray-700"
+                                        />
+                                      </div>
+                                    </div>
+                                    <p className="text-xs text-gray-500 mt-1">
+                                      Weekly hours: lab needs a lab room, class needs a classroom
+                                    </p>
                                   </div>
 
                                   {/* Pair Scheduling Toggle */}
@@ -2086,7 +2273,9 @@ export default function AutoBranchTimetable() {
                                       )}
                                     </button>
                                     <p className="text-xs text-gray-500 mt-1">
-                                      {subject.schedule_in_pairs ? "Will schedule in 2-hour blocks" : "Will schedule individually"}
+                                      {subject.schedule_in_pairs
+                                        ? "One 2-lecture block per day, slots 1–2 / 3–4 / …"
+                                        : "At most one lecture per day"}
                                     </p>
                                   </div>
                                 </div>
